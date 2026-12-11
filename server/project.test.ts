@@ -3,10 +3,17 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { detectGitBranches, readProjectPullRequest } from "./project";
+import {
+  clearProjectCaches,
+  detectGitBranches,
+  readProjectChanges,
+  readProjectCommits,
+  readProjectPullRequest,
+} from "./project";
 
 const dirs: string[] = [];
 afterEach(() => {
+  clearProjectCaches();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -192,5 +199,73 @@ describe("readProjectPullRequest", () => {
     dirs.push(cwd);
     const result = await readProjectPullRequest(paseoAt(cwd), "agent-not-git", { kind: "number", number: 7, repo: null });
     expect(result).toMatchObject({ ok: false, reason: "not-git" });
+  });
+});
+
+describe("project caching and snapshots", () => {
+  function paseoAt(cwd: string) {
+    return { agents: { ref: () => ({ current: () => ({ cwd }), refresh: async () => null }) } } as never;
+  }
+
+  it("returns stored snapshots for repeated blockKey changes reads unless refresh is true", async () => {
+    const { dir, git, commit } = repo();
+    git("checkout", "-q", "-b", "feat/snap");
+    commit("a.txt");
+
+    const first = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
+      blockKey: "block-1",
+      refresh: false,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.stored).toBe(false);
+    expect(first.files.map((f) => f.path)).toEqual(["a.txt"]);
+
+    // Add another commit after the snapshot was captured.
+    commit("b.txt");
+
+    const cached = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
+      blockKey: "block-1",
+      refresh: false,
+    });
+    expect(cached.ok).toBe(true);
+    if (!cached.ok) return;
+    expect(cached.stored).toBe(true);
+    expect(cached.files.map((f) => f.path)).toEqual(["a.txt"]);
+
+    const refreshed = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
+      blockKey: "block-1",
+      refresh: true,
+    });
+    expect(refreshed.ok).toBe(true);
+    if (!refreshed.ok) return;
+    expect(refreshed.stored).toBe(false);
+    expect(refreshed.files.map((f) => f.path).sort()).toEqual(["a.txt", "b.txt"]);
+  });
+
+  it("returns stored snapshots for repeated blockKey commits reads", async () => {
+    const { dir, git, commit } = repo();
+    git("checkout", "-q", "-b", "feat/commits");
+    commit("c1.txt");
+
+    const first = await readProjectCommits(paseoAt(dir), "agent-snap-2", {
+      blockKey: "commits-block-1",
+      refresh: false,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.stored).toBe(false);
+    expect(first.commits).toHaveLength(1);
+
+    commit("c2.txt");
+
+    const cached = await readProjectCommits(paseoAt(dir), "agent-snap-2", {
+      blockKey: "commits-block-1",
+      refresh: false,
+    });
+    expect(cached.ok).toBe(true);
+    if (!cached.ok) return;
+    expect(cached.stored).toBe(true);
+    expect(cached.commits).toHaveLength(1);
   });
 });

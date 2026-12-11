@@ -48,6 +48,7 @@ export function LiveUi({
   loadAudio,
   playAudio,
   superseded = false,
+  streaming = false,
   agentId,
   blockKey,
   theme,
@@ -67,6 +68,7 @@ export function LiveUi({
   loadAudio: UiRuntime["loadAudio"];
   playAudio: UiRuntime["playAudio"];
   superseded?: boolean;
+  streaming?: boolean;
   agentId: string | null;
   blockKey: string | null;
   theme: PluginTheme;
@@ -166,6 +168,7 @@ export function LiveUi({
       setQueued,
       queued: (id) => queue.find((item) => item.id === `${queuePrefix}:${id}`)?.text ?? null,
       superseded,
+      streaming,
       agentId,
       blockKey,
       theme,
@@ -192,6 +195,7 @@ export function LiveUi({
       queuePrefix,
       setQueued,
       superseded,
+      streaming,
       agentId,
       blockKey,
       theme,
@@ -432,7 +436,29 @@ export function SpecBlockView({
   platform: "ios" | "android" | "web";
   footerLabel?: string;
 }) {
-  const result = useMemo(() => compileStreaming(code), [code]);
+  const [throttledCode, setThrottledCode] = useState(code);
+  const lastCompileAt = useRef(0);
+
+  useEffect(() => {
+    if (complete) {
+      setThrottledCode(code);
+      return;
+    }
+    const elapsed = Date.now() - lastCompileAt.current;
+    if (elapsed >= 150) {
+      lastCompileAt.current = Date.now();
+      setThrottledCode(code);
+      return;
+    }
+    const id = setTimeout(() => {
+      lastCompileAt.current = Date.now();
+      setThrottledCode(code);
+    }, 150 - elapsed);
+    return () => clearTimeout(id);
+  }, [code, complete]);
+
+  const effectiveCode = complete ? code : throttledCode;
+  const result = useMemo(() => compileStreaming(effectiveCode), [effectiveCode]);
   const lastGood = useRef(result.program === null ? null : result);
   if (result.program !== null) lastGood.current = result;
   const shown = lastGood.current;
@@ -499,6 +525,7 @@ export function SpecBlockView({
       readText={readText}
       loadAudio={loadAudio}
       playAudio={playAudio}
+      streaming={!complete}
       agentId={agentId}
       blockKey={scope === "gallery" ? null : stateKey}
       theme={theme}

@@ -58,7 +58,13 @@ export default function contribute(client: PluginClientContext) {
   client.addScreen({
     id: "gallery",
     title: "Gen-UI Gallery",
-    Component: (props) => <GalleryScreen {...props} playAudio={playAudio} />,
+    Component: (props) => (
+      <GalleryScreen
+        {...props}
+        playAudio={playAudio}
+        onOpenSettings={() => client.openSettings("preferences")}
+      />
+    ),
   });
 
   client.addSidebarHeaderItem({
@@ -73,7 +79,13 @@ export default function contribute(client: PluginClientContext) {
     icon: "LayoutGrid",
     context: "workspace",
     locations: ["workspace", "explorer"],
-    Component: (props) => <GalleryWorkspacePanel {...props} playAudio={playAudio} />,
+    Component: (props) => (
+      <GalleryWorkspacePanel
+        {...props}
+        playAudio={playAudio}
+        onOpenSettings={() => client.openSettings("preferences")}
+      />
+    ),
   });
 
   client.addSettingsScreen({

@@ -1,6 +1,6 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Image as RNImage, Pressable, StyleSheet, Text, View } from "react-native";
 import { fitView, project, tileZoom, toScreen, visibleTiles, zoomAround } from "../../shared/logic/mapMath";
 import { hotspotPoints, imageRef } from "../../shared/logic/references-model";
@@ -237,22 +237,28 @@ export function MapView({ props }: { props: Props }) {
   );
   const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view]);
   const [tileData, setTileData] = useState<ReadonlyMap<string, string>>(new Map());
+  const requestedTiles = useRef(new Set<string>());
 
   useEffect(() => {
     let live = true;
     for (const tile of tiles) {
       const k = `${tile.z}/${tile.x}/${tile.y}`;
-      if (tileData.has(k)) continue;
+      if (requestedTiles.current.has(k)) continue;
+      requestedTiles.current.add(k);
       void loadTile(tile.z, tile.x, tile.y).then((res) => {
-        if (live && res.ok) {
-          setTileData((prev) => new Map(prev).set(k, res.dataUrl));
+        if (res.ok) {
+          if (live) {
+            setTileData((prev) => new Map(prev).set(k, res.dataUrl));
+          }
+        } else {
+          requestedTiles.current.delete(k);
         }
       });
     }
     return () => {
       live = false;
     };
-  }, [loadTile, tiles, tileData]);
+  }, [loadTile, tiles]);
 
   return (
     <View

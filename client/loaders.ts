@@ -206,7 +206,17 @@ export type SearchResult =
   | { readonly ok: true; readonly image: FoundImage }
   | { readonly ok: false; readonly error: string; readonly off?: boolean };
 
+const MAX_SEARCH_CACHE = 200;
 const searchCache = new Map<string, Promise<SearchResult>>();
+
+function rememberBoundedMap<T>(map: Map<string, T>, key: string, value: T, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
 
 export function useImageSearch(query: string): SearchResult | null {
   const webSearch = useRpc(webSearchRpc);
@@ -222,7 +232,7 @@ export function useImageSearch(query: string): SearchResult | null {
         ok: false as const,
         error: cause instanceof Error ? cause.message : String(cause),
       }));
-      searchCache.set(key, pending);
+      rememberBoundedMap(searchCache, key, pending, MAX_SEARCH_CACHE);
       void pending.then((res) => {
         if (!res.ok) searchCache.delete(key);
       });
@@ -256,7 +266,7 @@ export function useGeocodePlace() {
         ok: false as const,
         error: cause instanceof Error ? cause.message : String(cause),
       }));
-      placeCache.set(key, pending);
+      rememberBoundedMap(placeCache, key, pending, MAX_SEARCH_CACHE);
       void pending.then((res) => {
         if (!res.ok) placeCache.delete(key);
       });
@@ -299,6 +309,36 @@ export function useMapTileLoader() {
   );
 }
 
+const PROJECT_SNAPSHOT_CACHE = new Map<string, unknown>();
+const PROJECT_IN_FLIGHT = new Map<string, Promise<unknown>>();
+const MAX_PROJECT_SNAPSHOTS = 200;
+
+function dedupProjectCall<T>(
+  key: string,
+  task: () => Promise<T>,
+  snapshotKey: string | null = null,
+  refresh = false,
+): Promise<T> {
+  if (snapshotKey !== null && !refresh) {
+    const cached = PROJECT_SNAPSHOT_CACHE.get(snapshotKey);
+    if (cached !== undefined) return Promise.resolve(cached as T);
+  }
+  const existing = PROJECT_IN_FLIGHT.get(key);
+  if (existing !== undefined) return existing as Promise<T>;
+  const pending = task()
+    .then((result) => {
+      if (snapshotKey !== null && typeof result === "object" && result !== null && "ok" in result && (result as { ok: unknown }).ok === true) {
+        rememberBoundedMap(PROJECT_SNAPSHOT_CACHE, snapshotKey, result, MAX_PROJECT_SNAPSHOTS);
+      }
+      return result;
+    })
+    .finally(() => {
+      PROJECT_IN_FLIGHT.delete(key);
+    });
+  PROJECT_IN_FLIGHT.set(key, pending);
+  return pending;
+}
+
 export function useProjectRpc() {
   const changes = useRpc(projectChangesRpc);
   const patches = useRpc(projectPatchesRpc);
@@ -316,7 +356,13 @@ export function useProjectRpc() {
         paths: string[] | null;
         blockKey: string | null;
         refresh: boolean;
-      }): Promise<ChangesResult> => changes(input),
+      }): Promise<ChangesResult> => {
+        const snapshotKey = input.blockKey
+          ? `changes:${input.blockKey}|${input.target ?? ""}|${JSON.stringify(input.paths)}`
+          : null;
+        const key = `changes:${input.agentId}|${input.target ?? ""}|${JSON.stringify(input.paths)}|${input.blockKey ?? ""}`;
+        return dedupProjectCall(key, () => changes(input), snapshotKey, input.refresh);
+      },
       patches: (input: {
         agentId: string;
         target: string | null;
@@ -326,12 +372,17 @@ export function useProjectRpc() {
         agentId: string;
         blockKey: string | null;
         refresh: boolean;
-      }): Promise<CommitsResult> => commits(input),
-      pullRequest: (input: { agentId: string; target: string | null }): Promise<PullRequestResult> => pullRequest(input),
+      }): Promise<CommitsResult> => {
+        const snapshotKey = input.blockKey ? `commits:${input.blockKey}` : null;
+        const key = `commits:${input.agentId}|${input.blockKey ?? ""}`;
+        return dedupProjectCall(key, () => commits(input), snapshotKey, input.refresh);
+      },
+      pullRequest: (input: { agentId: string; target: string | null }): Promise<PullRequestResult> =>
+        dedupProjectCall(`pr:${input.agentId}|${input.target ?? ""}`, () => pullRequest(input)),
       threads: (input: { agentId: string; ids: string[] | null }): Promise<ThreadsResult> =>
-        threads(input),
+        dedupProjectCall(`threads:${input.agentId}|${JSON.stringify(input.ids)}`, () => threads(input)),
       environments: (input: { agentId: string }): Promise<EnvironmentsResult> =>
-        environments(input),
+        dedupProjectCall(`envs:${input.agentId}`, () => environments(input)),
       environment: (input: {
         agentId: string;
         environmentId: string;

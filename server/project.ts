@@ -39,6 +39,85 @@ type PaseoApi = PluginHandlerContext["paseo"];
 
 const execFileAsync = promisify(execFile);
 
+const MAX_CONCURRENT_GIT = 4;
+const MAX_CONCURRENT_TIMELINES = 4;
+const MAX_AUTO_THREADS = 25;
+const MAX_TTL_ENTRIES = 200;
+const MAX_SNAPSHOT_ENTRIES = 300;
+
+const GIT_BRANCHES_TTL_MS = 10_000;
+const CHANGES_TTL_MS = 10_000;
+const COMMITS_TTL_MS = 15_000;
+const PR_TTL_MS = 30_000;
+const THREADS_TTL_MS = 5_000;
+const ENVIRONMENTS_TTL_MS = 10_000;
+
+function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (task) => {
+    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      active -= 1;
+      waiting.shift()?.();
+    }
+  };
+}
+
+const limitGit = createLimiter(MAX_CONCURRENT_GIT);
+const limitTimeline = createLimiter(MAX_CONCURRENT_TIMELINES);
+
+const inFlight = new Map<string, Promise<unknown>>();
+const ttlCache = new Map<string, { at: number; value: unknown }>();
+const blockSnapshots = new Map<string, unknown>();
+
+function rememberBounded<T>(map: Map<string, T>, key: string, value: T, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+async function cachedCall<T>(
+  key: string,
+  ttlMs: number,
+  task: () => Promise<T>,
+  shouldCache: (value: T) => boolean = () => true,
+  bypassCache = false,
+): Promise<T> {
+  if (!bypassCache && ttlMs > 0) {
+    const hit = ttlCache.get(key);
+    if (hit !== undefined && Date.now() - hit.at < ttlMs) {
+      return hit.value as T;
+    }
+  }
+  const existing = inFlight.get(key);
+  if (existing !== undefined) return existing as Promise<T>;
+  const pending = task()
+    .then((result) => {
+      if (ttlMs > 0 && shouldCache(result)) {
+        rememberBounded(ttlCache, key, { at: Date.now(), value: result }, MAX_TTL_ENTRIES);
+      }
+      return result;
+    })
+    .finally(() => {
+      inFlight.delete(key);
+    });
+  inFlight.set(key, pending);
+  return pending;
+}
+
+export function clearProjectCaches(): void {
+  inFlight.clear();
+  ttlCache.clear();
+  blockSnapshots.clear();
+}
+
 function failure(reason: ProjectFailure["reason"], message: string): ProjectFailure {
   return { ok: false, reason, message };
 }
@@ -47,16 +126,23 @@ async function runGit(
   cwd: string,
   args: readonly string[],
 ): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
-  try {
-    const { stdout } = await execFileAsync("git", [...args], {
-      cwd,
-      maxBuffer: 8 * 1024 * 1024,
-      timeout: 10_000,
-    });
-    return { ok: true, stdout };
-  } catch (cause) {
-    return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
-  }
+  return limitGit(async () => {
+    try {
+      const { stdout } = await execFileAsync("git", [...args], {
+        cwd,
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: 10_000,
+      });
+      return { ok: true, stdout };
+    } catch (cause) {
+      return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+    }
+  });
+}
+
+function canPassPathsToGit(filter: readonly string[] | null): filter is readonly string[] {
+  if (filter === null || filter.length === 0) return false;
+  return filter.every((entry) => entry !== "" && !entry.startsWith("-") && !/[*?[\]!]/.test(entry));
 }
 
 export async function detectGitBranches(cwd: string): Promise<
@@ -71,20 +157,29 @@ export async function detectGitBranches(cwd: string): Promise<
     }
   | ProjectFailure
 > {
-  const inside = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!inside.ok || inside.stdout.trim() !== "true") {
-    return failure("not-git", "This agent's workspace isn't a git checkout");
-  }
-  const sym = await runGit(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]);
-  const headRes = await runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"]);
-  const head = headRes.ok ? headRes.stdout.trim().slice(0, 7) : null;
-  const branch = sym.ok ? sym.stdout.trim() || null : null;
-  const checkout = head === null ? "unborn" : branch !== null ? "branch" : "detached";
+  return cachedCall(
+    `branches:${cwd}`,
+    GIT_BRANCHES_TTL_MS,
+    async () => {
+      const inside = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
+      if (!inside.ok || inside.stdout.trim() !== "true") {
+        return failure("not-git", "This agent's workspace isn't a git checkout");
+      }
+      const [sym, headRes, originHead] = await Promise.all([
+        runGit(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]),
+        runGit(cwd, ["rev-parse", "--verify", "-q", "HEAD"]),
+        runGit(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]),
+      ]);
+      const head = headRes.ok ? headRes.stdout.trim().slice(0, 7) : null;
+      const branch = sym.ok ? sym.stdout.trim() || null : null;
+      const checkout = head === null ? "unborn" : branch !== null ? "branch" : "detached";
 
-  const originHead = await runGit(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
-  const defaultBranch = originHead.ok ? originHead.stdout.trim().replace(/^origin\//, "") : "";
-  const { base, baseRef } = await closestBase(cwd, branch, head !== null, defaultBranch);
-  return { ok: true, branch, head, base, baseRef, checkout };
+      const defaultBranch = originHead.ok ? originHead.stdout.trim().replace(/^origin\//, "") : "";
+      const { base, baseRef } = await closestBase(cwd, branch, head !== null, defaultBranch);
+      return { ok: true as const, branch, head, base, baseRef, checkout };
+    },
+    (res) => res.ok,
+  );
 }
 
 const BASE_CANDIDATES = ["main", "master", "dev", "develop"];
@@ -98,11 +193,19 @@ async function closestBase(
 ): Promise<{ base: string; baseRef: string }> {
   const names = [...new Set([defaultBranch, ...BASE_CANDIDATES].filter(Boolean))];
   // Both the remote and local ref of each name compete, so neither a stale origin nor a stale local copy wins.
-  const refs = names.flatMap((name) => [`origin/${name}`, name].map((ref) => ({ name, ref })));
-  const resolved = await Promise.all(
-    refs.map(async (c) => ((await runGit(cwd, ["rev-parse", "--verify", "-q", `${c.ref}^{commit}`])).ok ? c : null)),
+  const refs = names.flatMap((name) => [
+    { name, ref: `origin/${name}`, fullRef: `refs/remotes/origin/${name}` },
+    { name, ref: name, fullRef: `refs/heads/${name}` },
+  ]);
+  const listed = await runGit(cwd, [
+    "for-each-ref",
+    "--format=%(refname)",
+    ...refs.map((c) => c.fullRef),
+  ]);
+  const present = new Set(
+    listed.ok ? listed.stdout.split("\n").map((line) => line.trim()).filter(Boolean) : [],
   );
-  const existing = resolved.filter((c): c is { name: string; ref: string } => c !== null);
+  const existing = refs.filter((c) => present.has(c.fullRef));
   const fallback = existing[0] ?? { name: defaultBranch || "main", ref: defaultBranch || "main" };
   const own = existing.find((c) => c.name === branch);
   if (own) return { base: own.name, baseRef: own.ref };
@@ -110,14 +213,15 @@ async function closestBase(
 
   const scored = await Promise.all(
     existing.map(async (c) => {
-      const [ahead, behind] = await Promise.all([
-        runGit(cwd, ["rev-list", "--count", `${c.ref}..HEAD`]),
-        runGit(cwd, ["rev-list", "--count", `HEAD..${c.ref}`]),
-      ]);
-      const aheadCount = ahead.ok ? Number(ahead.stdout.trim()) : Number.POSITIVE_INFINITY;
+      const counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `${c.ref}...HEAD`]);
+      if (!counts.ok) return { ...c, ahead: Number.POSITIVE_INFINITY, mergedIn: false };
+      const [behindStr, aheadStr] = counts.stdout.trim().split(/\s+/);
+      const behindCount = Number(behindStr);
+      const aheadCount = Number(aheadStr);
+      const ahead = Number.isFinite(aheadCount) ? aheadCount : Number.POSITIVE_INFINITY;
       // A ref that already holds every HEAD commit and more has merged this branch; it isn't where it forked from.
-      const mergedIn = aheadCount === 0 && behind.ok && Number(behind.stdout.trim()) > 0;
-      return { ...c, ahead: aheadCount, mergedIn };
+      const mergedIn = ahead === 0 && Number.isFinite(behindCount) && behindCount > 0;
+      return { ...c, ahead, mergedIn };
     }),
   );
   const pool = scored.some((c) => !c.mergedIn) ? scored.filter((c) => !c.mergedIn) : scored;
@@ -446,6 +550,7 @@ export async function readProjectChanges(
   agentId: string,
   rawTarget: string | null,
   rawPaths: readonly string[] | null,
+  options: { blockKey?: string | null; refresh?: boolean } = {},
 ): Promise<ChangesResult> {
   const parsedTarget = parseChangesTarget(rawTarget);
   if (!parsedTarget.ok) return failure("invalid", parsedTarget.error);
@@ -456,105 +561,134 @@ export async function readProjectChanges(
 
   if (isSyntheticGalleryAgent(agentId)) return demoChanges(target, filter);
 
-  const cwd = await resolveAgentCwd(paseo, agentId);
-  if (!cwd) return demoChanges(target, filter);
-
-  const gitInfo = await detectGitBranches(cwd);
-  if (!gitInfo.ok) return gitInfo;
-
-  let diffArgs: string[];
-  let numstatArgs: string[];
-  let scope: ChangesScope;
-
-  if (target.kind === "commit") {
-    const subj = await runGit(cwd, ["show", "-s", "--format=%s", target.sha]);
-    scope = {
-      kind: "commit",
-      sha: target.sha,
-      subject: subj.ok ? subj.stdout.trim() || null : null,
-    };
-    diffArgs = ["show", "--format=", "--unified=3", target.sha];
-    numstatArgs = ["show", "--format=", "--numstat", "--find-renames", target.sha];
-  } else if (target.kind === "uncommitted" || gitInfo.checkout === "unborn" || gitInfo.branch === gitInfo.base) {
-    scope =
-      target.kind === "uncommitted" || gitInfo.checkout === "unborn"
-        ? { kind: "uncommitted", branch: gitInfo.branch, unborn: gitInfo.checkout === "unborn" }
-        : { kind: "branch", branch: gitInfo.branch, head: gitInfo.head, base: gitInfo.base, onBase: true };
-    diffArgs = ["diff", "HEAD", "--unified=3"];
-    numstatArgs = ["diff", "HEAD", "--numstat", "--find-renames"];
-  } else {
-    scope = {
-      kind: "branch",
-      branch: gitInfo.branch,
-      head: gitInfo.head,
-      base: gitInfo.base,
-      onBase: false,
-    };
-    diffArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--unified=3"];
-    numstatArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--numstat", "--find-renames"];
-  }
-
-  const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
-    runGit(cwd, numstatArgs),
-    runGit(cwd, [numstatArgs[0]!, ...numstatArgs.slice(1).map((a) => (a === "--numstat" ? "--name-status" : a))]),
-    runGit(cwd, diffArgs),
-  ]);
-
-  if (!numstatRes.ok) return failure("unavailable", numstatRes.error);
-
-  const kindByPath = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
-  if (nameStatusRes.ok) {
-    for (const line of nameStatusRes.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const parts = line.split("\t");
-      const code = parts[0] ?? "M";
-      if ((code.startsWith("R") || code.startsWith("C")) && parts.length >= 3) {
-        kindByPath.set(parts[2]!, { kind: mapStatusChar(code), previousPath: parts[1]! });
-      } else if (parts[1]) {
-        kindByPath.set(parts[1], { kind: mapStatusChar(code), previousPath: null });
-      }
+  const snapshotKey =
+    options.blockKey
+      ? `changes:${options.blockKey}|${rawTarget ?? ""}|${JSON.stringify(filter)}`
+      : null;
+  if (snapshotKey !== null && !options.refresh) {
+    const stored = blockSnapshots.get(snapshotKey) as ChangesResult | undefined;
+    if (stored !== undefined && stored.ok) {
+      return { ...stored, stored: true };
     }
   }
 
-  const allFiles: ChangedFile[] = [];
-  for (const line of numstatRes.stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const [addStr, delStr, rawPath] = line.split("\t");
-    if (!rawPath) continue;
-    const binary = addStr === "-" || delStr === "-";
-    const additions = binary ? 0 : Number(addStr) || 0;
-    const deletions = binary ? 0 : Number(delStr) || 0;
-    const meta = kindByPath.get(rawPath) ?? { kind: "modified" as const, previousPath: null };
-    allFiles.push({
-      path: rawPath,
-      previousPath: meta.previousPath,
-      kind: meta.kind,
-      additions,
-      deletions,
-      untracked: false,
-      diff: binary ? "binary" : "inline",
-    });
+  const cwd = await resolveAgentCwd(paseo, agentId);
+  if (!cwd) return demoChanges(target, filter);
+
+  const cacheKey = `changes:${cwd}|${rawTarget ?? ""}|${JSON.stringify(filter)}`;
+  const result = await cachedCall(
+    cacheKey,
+    CHANGES_TTL_MS,
+    async (): Promise<ChangesResult> => {
+      const gitInfo = await detectGitBranches(cwd);
+      if (!gitInfo.ok) return gitInfo;
+
+      let diffArgs: string[];
+      let numstatArgs: string[];
+      let scope: ChangesScope;
+
+      if (target.kind === "commit") {
+        const subj = await runGit(cwd, ["show", "-s", "--format=%s", target.sha]);
+        scope = {
+          kind: "commit",
+          sha: target.sha,
+          subject: subj.ok ? subj.stdout.trim() || null : null,
+        };
+        diffArgs = ["show", "--format=", "--unified=3", target.sha];
+        numstatArgs = ["show", "--format=", "--numstat", "--find-renames", target.sha];
+      } else if (target.kind === "uncommitted" || gitInfo.checkout === "unborn" || gitInfo.branch === gitInfo.base) {
+        scope =
+          target.kind === "uncommitted" || gitInfo.checkout === "unborn"
+            ? { kind: "uncommitted", branch: gitInfo.branch, unborn: gitInfo.checkout === "unborn" }
+            : { kind: "branch", branch: gitInfo.branch, head: gitInfo.head, base: gitInfo.base, onBase: true };
+        diffArgs = ["diff", "HEAD", "--unified=3"];
+        numstatArgs = ["diff", "HEAD", "--numstat", "--find-renames"];
+      } else {
+        scope = {
+          kind: "branch",
+          branch: gitInfo.branch,
+          head: gitInfo.head,
+          base: gitInfo.base,
+          onBase: false,
+        };
+        diffArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--unified=3"];
+        numstatArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--numstat", "--find-renames"];
+      }
+
+      if (canPassPathsToGit(filter)) {
+        diffArgs = [...diffArgs, "--", ...filter];
+      }
+
+      const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
+        runGit(cwd, numstatArgs),
+        runGit(cwd, [numstatArgs[0]!, ...numstatArgs.slice(1).map((a) => (a === "--numstat" ? "--name-status" : a))]),
+        runGit(cwd, diffArgs),
+      ]);
+
+      if (!numstatRes.ok) return failure("unavailable", numstatRes.error);
+
+      const kindByPath = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
+      if (nameStatusRes.ok) {
+        for (const line of nameStatusRes.stdout.split("\n")) {
+          if (!line.trim()) continue;
+          const parts = line.split("\t");
+          const code = parts[0] ?? "M";
+          if ((code.startsWith("R") || code.startsWith("C")) && parts.length >= 3) {
+            kindByPath.set(parts[2]!, { kind: mapStatusChar(code), previousPath: parts[1]! });
+          } else if (parts[1]) {
+            kindByPath.set(parts[1], { kind: mapStatusChar(code), previousPath: null });
+          }
+        }
+      }
+
+      const allFiles: ChangedFile[] = [];
+      for (const line of numstatRes.stdout.split("\n")) {
+        if (!line.trim()) continue;
+        const [addStr, delStr, rawPath] = line.split("\t");
+        if (!rawPath) continue;
+        const binary = addStr === "-" || delStr === "-";
+        const additions = binary ? 0 : Number(addStr) || 0;
+        const deletions = binary ? 0 : Number(delStr) || 0;
+        const meta = kindByPath.get(rawPath) ?? { kind: "modified" as const, previousPath: null };
+        allFiles.push({
+          path: rawPath,
+          previousPath: meta.previousPath,
+          kind: meta.kind,
+          additions,
+          deletions,
+          untracked: false,
+          diff: binary ? "binary" : "inline",
+        });
+      }
+
+      const files = allFiles.filter(
+        (f) => matchesPathFilter(f.path, filter) || (f.previousPath !== null && matchesPathFilter(f.previousPath, filter)),
+      );
+      const patches = parseUnifiedPatches(patchRes.ok ? patchRes.stdout : "").filter((p) =>
+        files.some((f) => f.path === p.path),
+      );
+
+      return {
+        ok: true,
+        scope,
+        files,
+        totalFiles: allFiles.length,
+        filter,
+        listTruncated: false,
+        patches,
+        livePatches: true,
+        takenAt: Date.now(),
+        stored: false,
+      };
+    },
+    (res) => res.ok,
+    Boolean(options.refresh),
+  );
+
+  if (snapshotKey !== null && result.ok) {
+    rememberBounded(blockSnapshots, snapshotKey, result, MAX_SNAPSHOT_ENTRIES);
   }
-
-  const files = allFiles.filter(
-    (f) => matchesPathFilter(f.path, filter) || (f.previousPath !== null && matchesPathFilter(f.previousPath, filter)),
-  );
-  const patches = parseUnifiedPatches(patchRes.ok ? patchRes.stdout : "").filter((p) =>
-    files.some((f) => f.path === p.path),
-  );
-
-  return {
-    ok: true,
-    scope,
-    files,
-    totalFiles: allFiles.length,
-    filter,
-    listTruncated: false,
-    patches,
-    livePatches: true,
-    takenAt: Date.now(),
-    stored: false,
-  };
+  return result;
 }
 
 function parseUnifiedPatches(rawDiff: string): FilePatch[] {
@@ -589,58 +723,84 @@ export async function readProjectPatches(
   return { ok: true, patches: changes.patches };
 }
 
-export async function readProjectCommits(paseo: PaseoApi, agentId: string): Promise<CommitsResult> {
+export async function readProjectCommits(
+  paseo: PaseoApi,
+  agentId: string,
+  options: { blockKey?: string | null; refresh?: boolean } = {},
+): Promise<CommitsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoCommits();
-  const cwd = await resolveAgentCwd(paseo, agentId);
-  if (!cwd) return demoCommits();
 
-  const gitInfo = await detectGitBranches(cwd);
-  if (!gitInfo.ok) return gitInfo;
-
-  const onBase = gitInfo.branch === gitInfo.base;
-  const range = onBase ? `-n ${MAX_COMMITS}` : `${gitInfo.baseRef}..HEAD`;
-  const logArgs = onBase
-    ? ["log", `-n`, String(MAX_COMMITS), "--format=%H%x09%h%x09%s%x09%an%x09%at"]
-    : ["log", range, "--format=%H%x09%h%x09%s%x09%an%x09%at"];
-  const logRes = await runGit(cwd, logArgs);
-  const commits = (logRes.ok ? logRes.stdout.split("\n") : [])
-    .filter((line) => line.trim() !== "")
-    .map((line) => {
-      const [sha = "", shortSha = "", subject = "", author = "", authoredAtStr = "0"] = line.split("\t");
-      return {
-        sha,
-        shortSha,
-        subject,
-        author,
-        authoredAt: Number(authoredAtStr) || 0,
-      };
-    });
-
-  let ahead: number | null = null;
-  let behind: number | null = null;
-  if (!onBase) {
-    const counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `${gitInfo.baseRef}...HEAD`]);
-    if (counts.ok) {
-      const [bStr, aStr] = counts.stdout.trim().split(/\s+/);
-      behind = Number(bStr) || 0;
-      ahead = Number(aStr) || 0;
+  const snapshotKey = options.blockKey ? `commits:${options.blockKey}` : null;
+  if (snapshotKey !== null && !options.refresh) {
+    const stored = blockSnapshots.get(snapshotKey) as CommitsResult | undefined;
+    if (stored !== undefined && stored.ok) {
+      return { ...stored, stored: true };
     }
   }
 
-  return {
-    ok: true,
-    branch: gitInfo.branch,
-    checkout: gitInfo.checkout,
-    head: gitInfo.head,
-    base: gitInfo.base,
-    onBase,
-    ahead,
-    behind,
-    commits: commits.slice(0, MAX_COMMITS),
-    commitsTruncated: commits.length > MAX_COMMITS,
-    takenAt: Date.now(),
-    stored: false,
-  };
+  const cwd = await resolveAgentCwd(paseo, agentId);
+  if (!cwd) return demoCommits();
+
+  const result = await cachedCall(
+    `commits:${cwd}`,
+    COMMITS_TTL_MS,
+    async (): Promise<CommitsResult> => {
+      const gitInfo = await detectGitBranches(cwd);
+      if (!gitInfo.ok) return gitInfo;
+
+      const onBase = gitInfo.branch === gitInfo.base;
+      const range = onBase ? `-n ${MAX_COMMITS}` : `${gitInfo.baseRef}..HEAD`;
+      const logArgs = onBase
+        ? ["log", `-n`, String(MAX_COMMITS), "--format=%H%x09%h%x09%s%x09%an%x09%at"]
+        : ["log", range, "--format=%H%x09%h%x09%s%x09%an%x09%at"];
+      const logRes = await runGit(cwd, logArgs);
+      const commits = (logRes.ok ? logRes.stdout.split("\n") : [])
+        .filter((line) => line.trim() !== "")
+        .map((line) => {
+          const [sha = "", shortSha = "", subject = "", author = "", authoredAtStr = "0"] = line.split("\t");
+          return {
+            sha,
+            shortSha,
+            subject,
+            author,
+            authoredAt: Number(authoredAtStr) || 0,
+          };
+        });
+
+      let ahead: number | null = null;
+      let behind: number | null = null;
+      if (!onBase) {
+        const counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `${gitInfo.baseRef}...HEAD`]);
+        if (counts.ok) {
+          const [bStr, aStr] = counts.stdout.trim().split(/\s+/);
+          behind = Number(bStr) || 0;
+          ahead = Number(aStr) || 0;
+        }
+      }
+
+      return {
+        ok: true,
+        branch: gitInfo.branch,
+        checkout: gitInfo.checkout,
+        head: gitInfo.head,
+        base: gitInfo.base,
+        onBase,
+        ahead,
+        behind,
+        commits: commits.slice(0, MAX_COMMITS),
+        commitsTruncated: commits.length > MAX_COMMITS,
+        takenAt: Date.now(),
+        stored: false,
+      };
+    },
+    (res) => res.ok,
+    Boolean(options.refresh),
+  );
+
+  if (snapshotKey !== null && result.ok) {
+    rememberBounded(blockSnapshots, snapshotKey, result, MAX_SNAPSHOT_ENTRIES);
+  }
+  return result;
 }
 
 export async function readProjectPullRequest(
@@ -661,121 +821,132 @@ export async function readProjectPullRequest(
     );
   }
 
-  let gitInfo: { branch: string | null; base: string } | null = null;
-  if (cwd && !named) {
-    const detected = await detectGitBranches(cwd);
-    if (!detected.ok) return detected;
-    gitInfo = detected;
-  }
-  const selector =
-    target.kind === "branch"
-      ? []
-      : target.repo === null
-        ? [String(target.number)]
-        : [String(target.number), "--repo", target.repo];
+  const targetKey =
+    target.kind === "branch" ? "branch" : `${target.repo ?? ""}#${target.number}`;
+  const cacheKey = `pr:${named ? (target.repo ?? "") : (cwd ?? "")}|${targetKey}`;
 
-  try {
-    const { stdout } = await execFileAsync(
-      "gh",
-      [
-        "pr",
-        "view",
-        ...selector,
-        "--json",
-        "number,title,url,state,isDraft,baseRefName,headRefName,reviewDecision,reviewRequests,mergeStateStatus,statusCheckRollup,updatedAt,autoMergeRequest",
-      ],
-      // A named repository is read without the workspace, which may be gone.
-      { cwd: named ? undefined : (cwd ?? undefined), timeout: 10_000 },
-    );
-    const pr = JSON.parse(stdout) as Record<string, unknown>;
-    const rawState = String(pr.state ?? "OPEN").toUpperCase();
-    const state: PullRequestInfo["state"] =
-      rawState === "MERGED" ? "merged" : rawState === "CLOSED" ? "closed" : pr.isDraft ? "draft" : "open";
-    const rollup = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
-    let passed = 0;
-    let failed = 0;
-    let pending = 0;
-    for (const check of rollup) {
-      if (typeof check !== "object" || check === null) continue;
-      const c = check as Record<string, unknown>;
-      const conclusion = String(c.conclusion ?? c.state ?? "").toUpperCase();
-      if (conclusion === "SUCCESS" || conclusion === "NEUTRAL" || conclusion === "SKIPPED") passed++;
-      else if (conclusion === "FAILURE" || conclusion === "ERROR" || conclusion === "TIMED_OUT") failed++;
-      else pending++;
-    }
-    const total = passed + failed + pending;
-    const checksState: PullRequestInfo["checks"]["state"] =
-      total === 0 ? "no_checks" : failed > 0 ? "failing" : pending > 0 ? "pending" : "passing";
-    const decision = String(pr.reviewDecision ?? "").toUpperCase();
-    const reviewRequests = Array.isArray(pr.reviewRequests) ? pr.reviewRequests.length : 0;
-    const reviewState: PullRequestInfo["review"]["state"] =
-      decision === "APPROVED"
-        ? "approved"
-        : decision === "CHANGES_REQUESTED"
-          ? "changes_requested"
-          : reviewRequests > 0
-            ? "review_requested"
-            : decision === "REVIEW_REQUIRED"
-              ? "review_required"
-              : "none";
-    const mergeStatus = String(pr.mergeStateStatus ?? "").toUpperCase();
-    const mergeability: PullRequestInfo["mergeability"] =
-      mergeStatus === "CLEAN" || mergeStatus === "HAS_HOOKS"
-        ? "mergeable"
-        : mergeStatus === "DIRTY"
-          ? "conflicts"
-          : mergeStatus === "BLOCKED"
-            ? "blocked"
-            : "unknown";
-    const attention: PullRequestInfo["attention"] =
-      state === "merged"
-        ? "merged"
-        : state === "closed"
-          ? "closed"
-          : state === "draft"
-            ? "draft"
-            : mergeability === "conflicts"
+  return cachedCall(
+    cacheKey,
+    PR_TTL_MS,
+    async (): Promise<PullRequestResult> => {
+      let gitInfo: { branch: string | null; base: string } | null = null;
+      if (cwd && !named) {
+        const detected = await detectGitBranches(cwd);
+        if (!detected.ok) return detected;
+        gitInfo = detected;
+      }
+      const selector =
+        target.kind === "branch"
+          ? []
+          : target.repo === null
+            ? [String(target.number)]
+            : [String(target.number), "--repo", target.repo];
+
+      try {
+        const { stdout } = await execFileAsync(
+          "gh",
+          [
+            "pr",
+            "view",
+            ...selector,
+            "--json",
+            "number,title,url,state,isDraft,baseRefName,headRefName,reviewDecision,reviewRequests,mergeStateStatus,statusCheckRollup,updatedAt,autoMergeRequest",
+          ],
+          // A named repository is read without the workspace, which may be gone.
+          { cwd: named ? undefined : (cwd ?? undefined), timeout: 10_000 },
+        );
+        const pr = JSON.parse(stdout) as Record<string, unknown>;
+        const rawState = String(pr.state ?? "OPEN").toUpperCase();
+        const state: PullRequestInfo["state"] =
+          rawState === "MERGED" ? "merged" : rawState === "CLOSED" ? "closed" : pr.isDraft ? "draft" : "open";
+        const rollup = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
+        let passed = 0;
+        let failed = 0;
+        let pending = 0;
+        for (const check of rollup) {
+          if (typeof check !== "object" || check === null) continue;
+          const c = check as Record<string, unknown>;
+          const conclusion = String(c.conclusion ?? c.state ?? "").toUpperCase();
+          if (conclusion === "SUCCESS" || conclusion === "NEUTRAL" || conclusion === "SKIPPED") passed++;
+          else if (conclusion === "FAILURE" || conclusion === "ERROR" || conclusion === "TIMED_OUT") failed++;
+          else pending++;
+        }
+        const total = passed + failed + pending;
+        const checksState: PullRequestInfo["checks"]["state"] =
+          total === 0 ? "no_checks" : failed > 0 ? "failing" : pending > 0 ? "pending" : "passing";
+        const decision = String(pr.reviewDecision ?? "").toUpperCase();
+        const reviewRequests = Array.isArray(pr.reviewRequests) ? pr.reviewRequests.length : 0;
+        const reviewState: PullRequestInfo["review"]["state"] =
+          decision === "APPROVED"
+            ? "approved"
+            : decision === "CHANGES_REQUESTED"
+              ? "changes_requested"
+              : reviewRequests > 0
+                ? "review_requested"
+                : decision === "REVIEW_REQUIRED"
+                  ? "review_required"
+                  : "none";
+        const mergeStatus = String(pr.mergeStateStatus ?? "").toUpperCase();
+        const mergeability: PullRequestInfo["mergeability"] =
+          mergeStatus === "CLEAN" || mergeStatus === "HAS_HOOKS"
+            ? "mergeable"
+            : mergeStatus === "DIRTY"
               ? "conflicts"
-              : checksState === "failing"
-                ? "checks_failed"
-                : reviewState === "changes_requested"
-                  ? "changes_requested"
-                  : reviewState === "approved" && checksState === "passing"
-                    ? "ready_to_merge"
-                    : "review_requested";
+              : mergeStatus === "BLOCKED"
+                ? "blocked"
+                : "unknown";
+        const attention: PullRequestInfo["attention"] =
+          state === "merged"
+            ? "merged"
+            : state === "closed"
+              ? "closed"
+              : state === "draft"
+                ? "draft"
+                : mergeability === "conflicts"
+                  ? "conflicts"
+                  : checksState === "failing"
+                    ? "checks_failed"
+                    : reviewState === "changes_requested"
+                      ? "changes_requested"
+                      : reviewState === "approved" && checksState === "passing"
+                        ? "ready_to_merge"
+                        : "review_requested";
 
-    return {
-      ok: true,
-      branch: gitInfo?.branch ?? null,
-      pullRequest: {
-        number: Number(pr.number) || 0,
-        title: String(pr.title ?? ""),
-        url: String(pr.url ?? ""),
-        state,
-        baseRef: String(pr.baseRefName ?? gitInfo?.base ?? ""),
-        headRef: String(pr.headRefName ?? gitInfo?.branch ?? ""),
-        checks: { state: checksState, passed, failed, pending, total },
-        review: { state: reviewState, requests: reviewRequests },
-        mergeability,
-        attention,
-        autoMerge: Boolean(pr.autoMergeRequest),
-        inMergeQueue: false,
-        updatedAt: typeof pr.updatedAt === "string" ? Date.parse(pr.updatedAt) : null,
-      },
-      fetchedAt: Date.now(),
-    };
-  } catch {
-    if (target.kind === "number") {
-      const name = `${target.repo ?? ""}#${target.number}`;
-      return failure("not-found", `gh couldn't read pull request ${name}: it may not exist, or gh isn't signed in for it`);
-    }
-    return {
-      ok: true,
-      branch: gitInfo?.branch ?? null,
-      pullRequest: null,
-      fetchedAt: Date.now(),
-    };
-  }
+        return {
+          ok: true,
+          branch: gitInfo?.branch ?? null,
+          pullRequest: {
+            number: Number(pr.number) || 0,
+            title: String(pr.title ?? ""),
+            url: String(pr.url ?? ""),
+            state,
+            baseRef: String(pr.baseRefName ?? gitInfo?.base ?? ""),
+            headRef: String(pr.headRefName ?? gitInfo?.branch ?? ""),
+            checks: { state: checksState, passed, failed, pending, total },
+            review: { state: reviewState, requests: reviewRequests },
+            mergeability,
+            attention,
+            autoMerge: Boolean(pr.autoMergeRequest),
+            inMergeQueue: false,
+            updatedAt: typeof pr.updatedAt === "string" ? Date.parse(pr.updatedAt) : null,
+          },
+          fetchedAt: Date.now(),
+        };
+      } catch {
+        if (target.kind === "number") {
+          const name = `${target.repo ?? ""}#${target.number}`;
+          return failure("not-found", `gh couldn't read pull request ${name}: it may not exist, or gh isn't signed in for it`);
+        }
+        return {
+          ok: true,
+          branch: gitInfo?.branch ?? null,
+          pullRequest: null,
+          fetchedAt: Date.now(),
+        };
+      }
+    },
+    (res) => res.ok,
+  );
 }
 
 function mapAgentStatus(status: string): ThreadDisplayStatus {
@@ -803,68 +974,81 @@ export async function readProjectThreads(
   ids: readonly string[] | null,
 ): Promise<ThreadsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoThreads(ids);
-  try {
-    const { entries } = await paseo.agents.list();
-    const byId = new Map(entries.map((entry) => [entry.agent.id, entry.agent]));
-    const own = byId.get(agentId) ?? null;
-    const targetAgents =
-      ids === null
-        ? entries
-            .map((e) => e.agent)
-            .filter((a) => {
-              const p = parentAgentOf(a);
-              if (p === agentId) return true;
-              return own !== null && a.workspaceId === own.workspaceId && a.id !== agentId;
-            })
-        : ids.map((id) => byId.get(id) ?? null);
+  const cacheKey = `threads:${agentId}|${JSON.stringify(ids)}`;
+  return cachedCall(
+    cacheKey,
+    THREADS_TTL_MS,
+    async (): Promise<ThreadsResult> => {
+      try {
+        const { entries } = await paseo.agents.list();
+        const byId = new Map(entries.map((entry) => [entry.agent.id, entry.agent]));
+        const own = byId.get(agentId) ?? null;
+        const allTargetAgents =
+          ids === null
+            ? entries
+                .map((e) => e.agent)
+                .filter((a) => {
+                  const p = parentAgentOf(a);
+                  if (p === agentId) return true;
+                  return own !== null && a.workspaceId === own.workspaceId && a.id !== agentId;
+                })
+                .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+            : ids.map((id) => byId.get(id) ?? null);
+        const truncated = ids === null && allTargetAgents.length > MAX_AUTO_THREADS;
+        const targetAgents = truncated ? allTargetAgents.slice(0, MAX_AUTO_THREADS) : allTargetAgents;
 
-    const threads: (ThreadInfo | MissingThread)[] = await Promise.all(
-      targetAgents.map(async (agent, index): Promise<ThreadInfo | MissingThread> => {
-        if (!agent) {
-          return { found: false as const, id: ids?.[index] ?? "unknown" };
-        }
-        let latestText: string | null = null;
-        try {
-          const tl = await paseo.agents.ref(agent.id).timeline.refetch({ limit: 10 });
-          for (let i = tl.entries.length - 1; i >= 0; i--) {
-            const entry = tl.entries[i];
-            if (entry && entry.item.type === "assistant_message") {
-              latestText = entry.item.text;
-              break;
+        const threads: (ThreadInfo | MissingThread)[] = await Promise.all(
+          targetAgents.map(async (agent, index): Promise<ThreadInfo | MissingThread> => {
+            if (!agent) {
+              return { found: false as const, id: ids?.[index] ?? "unknown" };
             }
-          }
-        } catch {
-          // Ignore timeline fetch error
-        }
-        const requiresAttention = Boolean(agent.requiresAttention);
-        return {
-          found: true as const,
-          id: agent.id,
-          title: agent.title?.trim() || `Agent ${agent.id.slice(0, 8)}`,
-          status: mapAgentStatus(agent.status),
-          needsInput: requiresAttention && agent.attentionReason === "permission",
-          archived: Boolean(agent.archivedAt),
-          provider: { id: agent.provider, name: agent.provider, logoUrl: null },
-          model: agent.model ?? null,
-          reasoning: agent.thinkingOptionId ?? null,
-          updatedAt: Date.parse(agent.updatedAt) || Date.now(),
-          lastMessage: lastMessage(latestText),
-          pending: null,
-          runningWorkers: 0,
-        };
-      }),
-    );
+            let latestText: string | null = null;
+            try {
+              const tl = await limitTimeline(() =>
+                paseo.agents.ref(agent.id).timeline.refetch({ limit: 10 }),
+              );
+              for (let i = tl.entries.length - 1; i >= 0; i--) {
+                const entry = tl.entries[i];
+                if (entry && entry.item.type === "assistant_message") {
+                  latestText = entry.item.text;
+                  break;
+                }
+              }
+            } catch {
+              // Ignore timeline fetch error
+            }
+            const requiresAttention = Boolean(agent.requiresAttention);
+            return {
+              found: true as const,
+              id: agent.id,
+              title: agent.title?.trim() || `Agent ${agent.id.slice(0, 8)}`,
+              status: mapAgentStatus(agent.status),
+              needsInput: requiresAttention && agent.attentionReason === "permission",
+              archived: Boolean(agent.archivedAt),
+              provider: { id: agent.provider, name: agent.provider, logoUrl: null },
+              model: agent.model ?? null,
+              reasoning: agent.thinkingOptionId ?? null,
+              updatedAt: Date.parse(agent.updatedAt) || Date.now(),
+              lastMessage: lastMessage(latestText),
+              pending: null,
+              runningWorkers: 0,
+            };
+          }),
+        );
 
-    return {
-      ok: true,
-      mode: ids === null ? "subthreads" : "ids",
-      threads,
-      truncated: false,
-      fetchedAt: Date.now(),
-    };
-  } catch (cause) {
-    return failure("unavailable", cause instanceof Error ? cause.message : String(cause));
-  }
+        return {
+          ok: true,
+          mode: ids === null ? "subthreads" : "ids",
+          threads,
+          truncated,
+          fetchedAt: Date.now(),
+        };
+      } catch (cause) {
+        return failure("unavailable", cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    (res) => res.ok,
+  );
 }
 
 export async function readProjectEnvironments(
@@ -873,76 +1057,83 @@ export async function readProjectEnvironments(
   withDetails: boolean,
 ): Promise<EnvironmentsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoEnvironments();
-  try {
-    const [workspacesRes, agentsRes] = await Promise.all([
-      paseo.workspaces.list(),
-      paseo.agents.list(),
-    ]);
-    const ownAgent = agentsRes.entries.find((e) => e.agent.id === agentId)?.agent ?? null;
-    const ownWorkspace =
-      workspacesRes.entries.find((w) => w.id === ownAgent?.workspaceId) ??
-      workspacesRes.entries[0] ??
-      null;
-    if (!ownWorkspace) return demoEnvironments();
+  return cachedCall(
+    `environments:${agentId}|${withDetails ? "1" : "0"}`,
+    ENVIRONMENTS_TTL_MS,
+    async (): Promise<EnvironmentsResult> => {
+      try {
+        const [workspacesRes, agentsRes] = await Promise.all([
+          paseo.workspaces.list(),
+          paseo.agents.list(),
+        ]);
+        const ownAgent = agentsRes.entries.find((e) => e.agent.id === agentId)?.agent ?? null;
+        const ownWorkspace =
+          workspacesRes.entries.find((w) => w.id === ownAgent?.workspaceId) ??
+          workspacesRes.entries[0] ??
+          null;
+        if (!ownWorkspace) return demoEnvironments();
 
-    const projectWorkspaces = workspacesRes.entries.filter(
-      (w) => w.projectId === ownWorkspace.projectId,
-    );
-    const environments: EnvironmentInfo[] = await Promise.all(
-      projectWorkspaces.map(async (ws): Promise<EnvironmentInfo> => {
-        const wsAgents = agentsRes.entries
-          .map((e) => e.agent)
-          .filter((a) => a.workspaceId === ws.id);
-        const threads: EnvironmentThread[] = wsAgents.slice(0, 5).map((a) => ({
-          id: a.id,
-          title: a.title?.trim() || `Agent ${a.id.slice(0, 8)}`,
-          status: mapAgentStatus(a.status),
-          needsInput: Boolean(a.requiresAttention) && a.attentionReason === "permission",
-          archived: Boolean(a.archivedAt),
-          subthread: parentAgentOf(a) !== null,
-          activeAt: Date.parse(a.updatedAt) || Date.now(),
-        }));
-        const live = threads.filter((t) => !t.archived);
-        const dir = ws.workspaceDirectory;
-        const gitInfo = dir ? await detectGitBranches(dir) : null;
-        const branch = gitInfo && gitInfo.ok ? gitInfo.branch : null;
-        const base = gitInfo && gitInfo.ok ? gitInfo.base : "main";
-        const detail = withDetails ? await readWorkspaceDetail(ws.id, dir) : null;
+        const projectWorkspaces = workspacesRes.entries.filter(
+          (w) => w.projectId === ownWorkspace.projectId,
+        );
+        const environments: EnvironmentInfo[] = await Promise.all(
+          projectWorkspaces.map(async (ws): Promise<EnvironmentInfo> => {
+            const wsAgents = agentsRes.entries
+              .map((e) => e.agent)
+              .filter((a) => a.workspaceId === ws.id);
+            const threads: EnvironmentThread[] = wsAgents.slice(0, 5).map((a) => ({
+              id: a.id,
+              title: a.title?.trim() || `Agent ${a.id.slice(0, 8)}`,
+              status: mapAgentStatus(a.status),
+              needsInput: Boolean(a.requiresAttention) && a.attentionReason === "permission",
+              archived: Boolean(a.archivedAt),
+              subthread: parentAgentOf(a) !== null,
+              activeAt: Date.parse(a.updatedAt) || Date.now(),
+            }));
+            const live = threads.filter((t) => !t.archived);
+            const dir = ws.workspaceDirectory;
+            const gitInfo = dir ? await detectGitBranches(dir) : null;
+            const branch = gitInfo && gitInfo.ok ? gitInfo.branch : null;
+            const base = gitInfo && gitInfo.ok ? gitInfo.base : "main";
+            const detail = withDetails ? await readWorkspaceDetail(ws.id, dir) : null;
+            return {
+              id: ws.id,
+              name: ws.title ?? ws.id,
+              kind: ws.workspaceKind === "worktree" ? "managed-worktree" : "checkout",
+              provider: ws.workspaceKind,
+              path: dir,
+              branch,
+              defaultBranch: base,
+              base,
+              git: ws.projectKind === "git",
+              life: ws.archivingAt ? "retiring" : "ready",
+              current: ws.id === ownWorkspace.id,
+              threads,
+              threadCounts: {
+                total: wsAgents.length,
+                live: live.length,
+                running: live.filter((t) => t.status === "active").length,
+                needsInput: live.filter((t) => t.needsInput).length,
+              },
+              activeAt: threads[0]?.activeAt ?? null,
+              updatedAt: Date.now(),
+              detail,
+            };
+          }),
+        );
+
         return {
-          id: ws.id,
-          name: ws.title ?? ws.id,
-          kind: ws.workspaceKind === "worktree" ? "managed-worktree" : "checkout",
-          provider: ws.workspaceKind,
-          path: dir,
-          branch,
-          defaultBranch: base,
-          base,
-          git: ws.projectKind === "git",
-          life: ws.archivingAt ? "retiring" : "ready",
-          current: ws.id === ownWorkspace.id,
-          threads,
-          threadCounts: {
-            total: wsAgents.length,
-            live: live.length,
-            running: live.filter((t) => t.status === "active").length,
-            needsInput: live.filter((t) => t.needsInput).length,
-          },
-          activeAt: threads[0]?.activeAt ?? null,
-          updatedAt: Date.now(),
-          detail,
+          ok: true,
+          environments,
+          threadsTruncated: false,
+          fetchedAt: Date.now(),
         };
-      }),
-    );
-
-    return {
-      ok: true,
-      environments,
-      threadsTruncated: false,
-      fetchedAt: Date.now(),
-    };
-  } catch (cause) {
-    return failure("unavailable", cause instanceof Error ? cause.message : String(cause));
-  }
+      } catch (cause) {
+        return failure("unavailable", cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    (res) => res.ok,
+  );
 }
 
 async function readWorkspaceDetail(

@@ -31,6 +31,7 @@ export interface UiRuntime {
   /** The text of this block's queue entry `id`, or null. */
   queued(id: string): string | null;
   superseded: boolean;
+  streaming?: boolean;
   agentId: string | null;
   blockKey: string | null;
   theme: PluginTheme;

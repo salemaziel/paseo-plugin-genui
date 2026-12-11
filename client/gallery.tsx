@@ -54,7 +54,7 @@ export function GallerySidebarItem({ currentScreen, openScreen }: PluginSidebarI
 }
 
 export function GalleryScreen(
-  props: PluginScreenProps & { playAudio: UiRuntime["playAudio"] },
+  props: PluginScreenProps & { playAudio: UiRuntime["playAudio"]; onOpenSettings?: () => void },
 ) {
   return (
     <GalleryBody
@@ -62,13 +62,14 @@ export function GalleryScreen(
       compact={props.layout.compact}
       platform={props.layout.platform}
       playAudio={props.playAudio}
+      onOpenSettings={props.onOpenSettings}
       initialComponent={props.params.component ?? null}
     />
   );
 }
 
 export function GalleryWorkspacePanel(
-  props: PluginWorkspacePanelProps & { playAudio: UiRuntime["playAudio"] },
+  props: PluginWorkspacePanelProps & { playAudio: UiRuntime["playAudio"]; onOpenSettings?: () => void },
 ) {
   return (
     <GalleryBody
@@ -76,6 +77,7 @@ export function GalleryWorkspacePanel(
       compact={props.layout.compact}
       platform={props.layout.platform}
       playAudio={props.playAudio}
+      onOpenSettings={props.onOpenSettings}
       initialComponent={null}
     />
   );
@@ -86,12 +88,14 @@ function GalleryBody({
   compact,
   platform,
   playAudio,
+  onOpenSettings,
   initialComponent,
 }: {
   theme: PluginTheme;
   compact: boolean;
   platform: "ios" | "android" | "web";
   playAudio: UiRuntime["playAudio"];
+  onOpenSettings?: () => void;
   initialComponent: string | null;
 }) {
   const listGallery = useRpc(galleryListRpc);
@@ -163,7 +167,7 @@ function GalleryBody({
             {COMPONENT_COUNT} components in 10 groups · {files.length} live examples
           </Text>
         </View>
-        <View style={{ flexDirection: "row", gap: 6 }}>
+        <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
           {(["browse", "playground"] as const).map((tab) => {
             const active = mode === tab;
             return (
@@ -190,6 +194,27 @@ function GalleryBody({
               </Pressable>
             );
           })}
+          {onOpenSettings ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Generative UI Settings"
+              onPress={onOpenSettings}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <Icon name="Settings" size={13} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+                Settings
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       </View>
 

@@ -32,7 +32,7 @@ import { Diff } from "./data";
 const CHANGES_ROWS = 50;
 
 export function Changes({ props }: { props: Props }) {
-  const { theme, agentId, blockKey } = useUiRuntime();
+  const { theme, agentId, blockKey, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const rawTarget = optionalText(props.target);
   const pathsKey = JSON.stringify(props.paths ?? null);
@@ -46,6 +46,7 @@ export function Changes({ props }: { props: Props }) {
   const showAll = expandedFor === requestKey;
 
   useEffect(() => {
+    if (streaming) return;
     const parsedTarget = parseChangesTarget(rawTarget);
     if (!parsedTarget.ok || !parsedPaths.ok) return;
     let live = true;
@@ -63,7 +64,7 @@ export function Changes({ props }: { props: Props }) {
     return () => {
       live = false;
     };
-  }, [agentId, blockKey, parsedPaths, projectRpc, rawTarget]);
+  }, [agentId, blockKey, parsedPaths, projectRpc, rawTarget, streaming]);
 
   if (!parsedPaths.ok) return <ErrorLine message={parsedPaths.error} />;
   if (state === null) {
@@ -165,13 +166,13 @@ export function Changes({ props }: { props: Props }) {
 }
 
 export function Commits({ props }: { props: Props }) {
-  const { theme, agentId, blockKey } = useUiRuntime();
+  const { theme, agentId, blockKey, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const limitParsed = parseCommitLimit(props.limit);
   const [state, setState] = useState<CommitsResult | null>(null);
 
   useEffect(() => {
-    if (!limitParsed.ok) return;
+    if (streaming || !limitParsed.ok) return;
     let live = true;
     void projectRpc
       .commits({ agentId: agentId ?? "gallery", blockKey, refresh: false })
@@ -181,7 +182,7 @@ export function Commits({ props }: { props: Props }) {
     return () => {
       live = false;
     };
-  }, [agentId, blockKey, limitParsed.ok, projectRpc]);
+  }, [agentId, blockKey, limitParsed.ok, projectRpc, streaming]);
 
   if (!limitParsed.ok) return <ErrorLine message={limitParsed.error} />;
   if (state === null) {
@@ -250,14 +251,14 @@ export function Commits({ props }: { props: Props }) {
 }
 
 export function PullRequest({ props }: { props: Props }) {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const rawTarget = optionalText(props.target);
   const parsedTarget = parsePullRequestTarget(rawTarget);
   const [state, setState] = useState<PullRequestResult | null>(null);
 
   useEffect(() => {
-    if (!parsePullRequestTarget(rawTarget).ok) return;
+    if (streaming || !parsePullRequestTarget(rawTarget).ok) return;
     let live = true;
     setState(null);
     void projectRpc.pullRequest({ agentId: agentId ?? "gallery", target: rawTarget }).then((res) => {
@@ -266,7 +267,7 @@ export function PullRequest({ props }: { props: Props }) {
     return () => {
       live = false;
     };
-  }, [agentId, projectRpc, rawTarget]);
+  }, [agentId, projectRpc, rawTarget, streaming]);
 
   if (!parsedTarget.ok) return <ErrorLine message={parsedTarget.error} />;
   if (state === null) {
@@ -317,7 +318,7 @@ export function PullRequest({ props }: { props: Props }) {
 }
 
 export function Threads({ props }: { props: Props }) {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const idsKey = JSON.stringify(props.ids ?? null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -325,7 +326,7 @@ export function Threads({ props }: { props: Props }) {
   const [state, setState] = useState<ThreadsResult | null>(null);
 
   useEffect(() => {
-    if (!parsedIds.ok) return;
+    if (streaming || !parsedIds.ok) return;
     let live = true;
     void projectRpc
       .threads({
@@ -338,7 +339,7 @@ export function Threads({ props }: { props: Props }) {
     return () => {
       live = false;
     };
-  }, [agentId, parsedIds, projectRpc]);
+  }, [agentId, parsedIds, projectRpc, streaming]);
 
   if (!parsedIds.ok) return <ErrorLine message={parsedIds.error} />;
   if (state === null) {
@@ -388,11 +389,12 @@ export function Threads({ props }: { props: Props }) {
 }
 
 export function Environments() {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const [state, setState] = useState<EnvironmentsResult | null>(null);
 
   useEffect(() => {
+    if (streaming) return;
     let live = true;
     void projectRpc.environments({ agentId: agentId ?? "gallery" }).then((res) => {
       if (live) setState(res);
@@ -400,7 +402,7 @@ export function Environments() {
     return () => {
       live = false;
     };
-  }, [agentId, projectRpc]);
+  }, [agentId, projectRpc, streaming]);
 
   if (state === null) {
     return (
