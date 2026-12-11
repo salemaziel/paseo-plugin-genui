@@ -309,32 +309,17 @@ export function useMapTileLoader() {
   );
 }
 
-const PROJECT_SNAPSHOT_CACHE = new Map<string, unknown>();
 const PROJECT_IN_FLIGHT = new Map<string, Promise<unknown>>();
-const MAX_PROJECT_SNAPSHOTS = 200;
 
-function dedupProjectCall<T>(
-  key: string,
-  task: () => Promise<T>,
-  snapshotKey: string | null = null,
-  refresh = false,
-): Promise<T> {
-  if (snapshotKey !== null && !refresh) {
-    const cached = PROJECT_SNAPSHOT_CACHE.get(snapshotKey);
-    if (cached !== undefined) return Promise.resolve(cached as T);
-  }
+function dedupProjectCall<T>(key: string, task: () => Promise<T>, bypass = false): Promise<T> {
   const existing = PROJECT_IN_FLIGHT.get(key);
-  if (existing !== undefined) return existing as Promise<T>;
-  const pending = task()
-    .then((result) => {
-      if (snapshotKey !== null && typeof result === "object" && result !== null && "ok" in result && (result as { ok: unknown }).ok === true) {
-        rememberBoundedMap(PROJECT_SNAPSHOT_CACHE, snapshotKey, result, MAX_PROJECT_SNAPSHOTS);
-      }
-      return result;
-    })
-    .finally(() => {
+  if (existing !== undefined && !bypass) return existing as Promise<T>;
+  const run = existing !== undefined ? () => existing.catch(() => undefined).then(task) : task;
+  const pending = run().finally(() => {
+    if (PROJECT_IN_FLIGHT.get(key) === pending) {
       PROJECT_IN_FLIGHT.delete(key);
-    });
+    }
+  });
   PROJECT_IN_FLIGHT.set(key, pending);
   return pending;
 }
@@ -357,11 +342,8 @@ export function useProjectRpc() {
         blockKey: string | null;
         refresh: boolean;
       }): Promise<ChangesResult> => {
-        const snapshotKey = input.blockKey
-          ? `changes:${input.blockKey}|${input.target ?? ""}|${JSON.stringify(input.paths)}`
-          : null;
-        const key = `changes:${input.agentId}|${input.target ?? ""}|${JSON.stringify(input.paths)}|${input.blockKey ?? ""}`;
-        return dedupProjectCall(key, () => changes(input), snapshotKey, input.refresh);
+        const key = `changes:${input.agentId}|${input.target ?? ""}|${JSON.stringify(input.paths)}`;
+        return dedupProjectCall(key, () => changes(input), input.refresh);
       },
       patches: (input: {
         agentId: string;
@@ -373,9 +355,8 @@ export function useProjectRpc() {
         blockKey: string | null;
         refresh: boolean;
       }): Promise<CommitsResult> => {
-        const snapshotKey = input.blockKey ? `commits:${input.blockKey}` : null;
-        const key = `commits:${input.agentId}|${input.blockKey ?? ""}`;
-        return dedupProjectCall(key, () => commits(input), snapshotKey, input.refresh);
+        const key = `commits:${input.agentId}`;
+        return dedupProjectCall(key, () => commits(input), input.refresh);
       },
       pullRequest: (input: { agentId: string; target: string | null }): Promise<PullRequestResult> =>
         dedupProjectCall(`pr:${input.agentId}|${input.target ?? ""}`, () => pullRequest(input)),

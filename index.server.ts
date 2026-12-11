@@ -196,14 +196,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(webGeocodeRpc, ({ name, near }) => web.geocode(name, near));
   server.handle(webTileRpc, ({ z, x, y }) => web.tile(z, x, y));
 
-  server.handle(projectChangesRpc, ({ agentId, target, paths, blockKey, refresh }, { paseo }) =>
-    readProjectChanges(paseo, agentId, target, paths, { blockKey, refresh }),
+  server.handle(projectChangesRpc, ({ agentId, target, paths, refresh }, { paseo }) =>
+    readProjectChanges(paseo, agentId, target, paths, { refresh }),
   );
   server.handle(projectPatchesRpc, ({ agentId, target, paths }, { paseo }) =>
     readProjectPatches(paseo, agentId, target, paths),
   );
-  server.handle(projectCommitsRpc, ({ agentId, blockKey, refresh }, { paseo }) =>
-    readProjectCommits(paseo, agentId, { blockKey, refresh }),
+  server.handle(projectCommitsRpc, ({ agentId, refresh }, { paseo }) =>
+    readProjectCommits(paseo, agentId, { refresh }),
   );
   server.handle(projectPullRequestRpc, ({ agentId, target }, { paseo }) => {
     const parsed = parsePullRequestTarget(target);

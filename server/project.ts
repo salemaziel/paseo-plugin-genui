@@ -43,7 +43,8 @@ const MAX_CONCURRENT_GIT = 4;
 const MAX_CONCURRENT_TIMELINES = 4;
 const MAX_AUTO_THREADS = 25;
 const MAX_TTL_ENTRIES = 200;
-const MAX_SNAPSHOT_ENTRIES = 300;
+const MAX_TTL_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_CACHE_BYTES = 4 * 1024 * 1024;
 
 const GIT_BRANCHES_TTL_MS = 10_000;
 const CHANGES_TTL_MS = 10_000;
@@ -56,13 +57,20 @@ function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
   let active = 0;
   const waiting: (() => void)[] = [];
   return async (task) => {
-    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
-    active += 1;
+    if (active >= max) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      active += 1;
+    }
     try {
       return await task();
     } finally {
-      active -= 1;
-      waiting.shift()?.();
+      const next = waiting.shift();
+      if (next !== undefined) {
+        next();
+      } else {
+        active -= 1;
+      }
     }
   };
 }
@@ -70,16 +78,34 @@ function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
 const limitGit = createLimiter(MAX_CONCURRENT_GIT);
 const limitTimeline = createLimiter(MAX_CONCURRENT_TIMELINES);
 
+let cacheGeneration = 0;
 const inFlight = new Map<string, Promise<unknown>>();
-const ttlCache = new Map<string, { at: number; value: unknown }>();
-const blockSnapshots = new Map<string, unknown>();
+const ttlCache = new Map<string, { at: number; bytes: number; value: unknown }>();
+let ttlCacheBytes = 0;
 
-function rememberBounded<T>(map: Map<string, T>, key: string, value: T, max: number): void {
-  map.delete(key);
-  map.set(key, value);
-  if (map.size > max) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+function estimateBytes(value: unknown): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+  } catch {
+    return 1024;
+  }
+}
+
+function setTtlEntry(key: string, value: unknown): void {
+  const bytes = estimateBytes(value);
+  if (bytes > MAX_SINGLE_CACHE_BYTES) return;
+  const prev = ttlCache.get(key);
+  if (prev !== undefined) {
+    ttlCacheBytes -= prev.bytes;
+    ttlCache.delete(key);
+  }
+  ttlCache.set(key, { at: Date.now(), bytes, value });
+  ttlCacheBytes += bytes;
+  while (ttlCache.size > MAX_TTL_ENTRIES || ttlCacheBytes > MAX_TTL_BYTES) {
+    const oldest = ttlCache.entries().next().value;
+    if (oldest === undefined) break;
+    ttlCache.delete(oldest[0]);
+    ttlCacheBytes -= oldest[1].bytes;
   }
 }
 
@@ -97,25 +123,31 @@ async function cachedCall<T>(
     }
   }
   const existing = inFlight.get(key);
-  if (existing !== undefined) return existing as Promise<T>;
-  const pending = task()
+  if (existing !== undefined && !bypassCache) return existing as Promise<T>;
+
+  const gen = cacheGeneration;
+  const run = existing !== undefined ? () => existing.catch(() => undefined).then(task) : task;
+  const pending = run()
     .then((result) => {
-      if (ttlMs > 0 && shouldCache(result)) {
-        rememberBounded(ttlCache, key, { at: Date.now(), value: result }, MAX_TTL_ENTRIES);
+      if (gen === cacheGeneration && ttlMs > 0 && shouldCache(result)) {
+        setTtlEntry(key, result);
       }
       return result;
     })
     .finally(() => {
-      inFlight.delete(key);
+      if (inFlight.get(key) === pending) {
+        inFlight.delete(key);
+      }
     });
   inFlight.set(key, pending);
   return pending;
 }
 
 export function clearProjectCaches(): void {
+  cacheGeneration += 1;
   inFlight.clear();
   ttlCache.clear();
-  blockSnapshots.clear();
+  ttlCacheBytes = 0;
 }
 
 function failure(reason: ProjectFailure["reason"], message: string): ProjectFailure {
@@ -140,9 +172,8 @@ async function runGit(
   });
 }
 
-function canPassPathsToGit(filter: readonly string[] | null): filter is readonly string[] {
-  if (filter === null || filter.length === 0) return false;
-  return filter.every((entry) => entry !== "" && !entry.startsWith("-") && !/[*?[\]!]/.test(entry));
+function toRootLiteralPathspecs(filter: readonly string[]): string[] {
+  return filter.map((entry) => `:(top,literal)${entry}`);
 }
 
 export async function detectGitBranches(cwd: string): Promise<
@@ -213,7 +244,7 @@ async function closestBase(
 
   const scored = await Promise.all(
     existing.map(async (c) => {
-      const counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `${c.ref}...HEAD`]);
+      const counts = await runGit(cwd, ["rev-list", "--left-right", "--count", `${c.fullRef}...HEAD`]);
       if (!counts.ok) return { ...c, ahead: Number.POSITIVE_INFINITY, mergedIn: false };
       const [behindStr, aheadStr] = counts.stdout.trim().split(/\s+/);
       const behindCount = Number(behindStr);
@@ -550,7 +581,7 @@ export async function readProjectChanges(
   agentId: string,
   rawTarget: string | null,
   rawPaths: readonly string[] | null,
-  options: { blockKey?: string | null; refresh?: boolean } = {},
+  options: { refresh?: boolean } = {},
 ): Promise<ChangesResult> {
   const parsedTarget = parseChangesTarget(rawTarget);
   if (!parsedTarget.ok) return failure("invalid", parsedTarget.error);
@@ -561,22 +592,11 @@ export async function readProjectChanges(
 
   if (isSyntheticGalleryAgent(agentId)) return demoChanges(target, filter);
 
-  const snapshotKey =
-    options.blockKey
-      ? `changes:${options.blockKey}|${rawTarget ?? ""}|${JSON.stringify(filter)}`
-      : null;
-  if (snapshotKey !== null && !options.refresh) {
-    const stored = blockSnapshots.get(snapshotKey) as ChangesResult | undefined;
-    if (stored !== undefined && stored.ok) {
-      return { ...stored, stored: true };
-    }
-  }
-
   const cwd = await resolveAgentCwd(paseo, agentId);
   if (!cwd) return demoChanges(target, filter);
 
   const cacheKey = `changes:${cwd}|${rawTarget ?? ""}|${JSON.stringify(filter)}`;
-  const result = await cachedCall(
+  return cachedCall(
     cacheKey,
     CHANGES_TTL_MS,
     async (): Promise<ChangesResult> => {
@@ -615,8 +635,8 @@ export async function readProjectChanges(
         numstatArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--numstat", "--find-renames"];
       }
 
-      if (canPassPathsToGit(filter)) {
-        diffArgs = [...diffArgs, "--", ...filter];
+      if (filter !== null && filter.length > 0) {
+        diffArgs = [...diffArgs, "--", ...toRootLiteralPathspecs(filter)];
       }
 
       const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
@@ -684,11 +704,6 @@ export async function readProjectChanges(
     (res) => res.ok,
     Boolean(options.refresh),
   );
-
-  if (snapshotKey !== null && result.ok) {
-    rememberBounded(blockSnapshots, snapshotKey, result, MAX_SNAPSHOT_ENTRIES);
-  }
-  return result;
 }
 
 function parseUnifiedPatches(rawDiff: string): FilePatch[] {
@@ -726,22 +741,14 @@ export async function readProjectPatches(
 export async function readProjectCommits(
   paseo: PaseoApi,
   agentId: string,
-  options: { blockKey?: string | null; refresh?: boolean } = {},
+  options: { refresh?: boolean } = {},
 ): Promise<CommitsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoCommits();
-
-  const snapshotKey = options.blockKey ? `commits:${options.blockKey}` : null;
-  if (snapshotKey !== null && !options.refresh) {
-    const stored = blockSnapshots.get(snapshotKey) as CommitsResult | undefined;
-    if (stored !== undefined && stored.ok) {
-      return { ...stored, stored: true };
-    }
-  }
 
   const cwd = await resolveAgentCwd(paseo, agentId);
   if (!cwd) return demoCommits();
 
-  const result = await cachedCall(
+  return cachedCall(
     `commits:${cwd}`,
     COMMITS_TTL_MS,
     async (): Promise<CommitsResult> => {
@@ -796,11 +803,6 @@ export async function readProjectCommits(
     (res) => res.ok,
     Boolean(options.refresh),
   );
-
-  if (snapshotKey !== null && result.ok) {
-    rememberBounded(blockSnapshots, snapshotKey, result, MAX_SNAPSHOT_ENTRIES);
-  }
-  return result;
 }
 
 export async function readProjectPullRequest(

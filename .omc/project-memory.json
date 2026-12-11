@@ -1,0 +1,146 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1797025140518,
+  "projectRoot": "/home/pc/ai-management/paseo-plugin-genui",
+  "techStack": {
+    "languages": [
+      {
+        "name": "JavaScript/TypeScript",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "package.json"
+        ]
+      },
+      {
+        "name": "TypeScript",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "tsconfig.json"
+        ]
+      }
+    ],
+    "frameworks": [
+      {
+        "name": "react",
+        "version": "19.1.0",
+        "category": "frontend"
+      },
+      {
+        "name": "vitest",
+        "version": "4.1.11",
+        "category": "testing"
+      }
+    ],
+    "packageManager": "npm",
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": null,
+    "testCommand": "npm test",
+    "lintCommand": null,
+    "devCommand": null,
+    "scripts": {
+      "typecheck": "tsc --noEmit",
+      "test": "vitest run"
+    }
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "assets"
+    ],
+    "gitBranches": {
+      "defaultBranch": "main",
+      "branchingStrategy": null
+    }
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "assets": {
+      "path": "assets",
+      "purpose": "Static assets",
+      "fileCount": 6,
+      "lastAccessed": 1797025140450,
+      "keyFiles": [
+        "icon.png",
+        "icon.svg",
+        "screenshot-chat.png",
+        "screenshot-gallery.png",
+        "screenshot-map.png"
+      ]
+    },
+    "client": {
+      "path": "client",
+      "purpose": null,
+      "fileCount": 11,
+      "lastAccessed": 1797025140458,
+      "keyFiles": [
+        "gallery.tsx",
+        "live-ui.tsx",
+        "loaders.ts",
+        "markdown.tsx",
+        "node-renderer.tsx"
+      ]
+    },
+    "gallery": {
+      "path": "gallery",
+      "purpose": null,
+      "fileCount": 177,
+      "lastAccessed": 1797025140488,
+      "keyFiles": [
+        "Acceptance-baseline.ui",
+        "Acceptance-checklist.ui",
+        "Acceptance-evidence.ui",
+        "Acceptance.ui",
+        "Badge.ui"
+      ]
+    },
+    "server": {
+      "path": "server",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1797025140510,
+      "keyFiles": [
+        "data-source.ts",
+        "project.test.ts",
+        "project.ts",
+        "render-tool.ts"
+      ]
+    },
+    "shared": {
+      "path": "shared",
+      "purpose": null,
+      "fileCount": 14,
+      "lastAccessed": 1797025140511,
+      "keyFiles": [
+        "actions-only.test.ts",
+        "button-state.test.ts",
+        "chart-series.test.ts",
+        "fallback.ts",
+        "findings-status.test.ts"
+      ]
+    },
+    "client/components": {
+      "path": "client/components",
+      "purpose": "UI components",
+      "fileCount": 11,
+      "lastAccessed": 1797025140512,
+      "keyFiles": [
+        "content.tsx",
+        "data.tsx",
+        "dev.tsx"
+      ]
+    }
+  },
+  "hotPaths": [],
+  "userDirectives": []
+}

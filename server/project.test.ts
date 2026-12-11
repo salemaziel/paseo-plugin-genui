@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -202,18 +202,36 @@ describe("readProjectPullRequest", () => {
   });
 });
 
-describe("project caching and snapshots", () => {
+describe("project caching and path filtering", () => {
   function paseoAt(cwd: string) {
     return { agents: { ref: () => ({ current: () => ({ cwd }), refresh: async () => null }) } } as never;
   }
 
-  it("returns stored snapshots for repeated blockKey changes reads unless refresh is true", async () => {
+  it("returns filtered patches when the agent cwd is a subdirectory of the repo", async () => {
+    const { dir, git } = repo();
+    git("checkout", "-q", "-b", "feat/subdir");
+    const subDir = join(dir, "pkg", "sub");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, "a.ts"), "export const x = 1;\n");
+    writeFileSync(join(dir, "top.ts"), "export const top = 1;\n");
+    git("add", ".");
+    git("commit", "-m", "add files");
+
+    const result = await readProjectChanges(paseoAt(join(dir, "pkg")), "agent-subdir-1", null, ["pkg/sub/a.ts"]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.files.map((f) => f.path)).toEqual(["pkg/sub/a.ts"]);
+    expect(result.patches.map((p) => p.path)).toEqual(["pkg/sub/a.ts"]);
+    expect(result.patches[0]?.patch).toContain("export const x = 1;");
+    expect(result.totalFiles).toBe(2);
+  });
+
+  it("reuses TTL-cached changes unless refresh is true", async () => {
     const { dir, git, commit } = repo();
-    git("checkout", "-q", "-b", "feat/snap");
+    git("checkout", "-q", "-b", "feat/ttl");
     commit("a.txt");
 
-    const first = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
-      blockKey: "block-1",
+    const first = await readProjectChanges(paseoAt(dir), "agent-ttl-1", null, null, {
       refresh: false,
     });
     expect(first.ok).toBe(true);
@@ -221,51 +239,43 @@ describe("project caching and snapshots", () => {
     expect(first.stored).toBe(false);
     expect(first.files.map((f) => f.path)).toEqual(["a.txt"]);
 
-    // Add another commit after the snapshot was captured.
     commit("b.txt");
 
-    const cached = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
-      blockKey: "block-1",
+    const cached = await readProjectChanges(paseoAt(dir), "agent-ttl-1", null, null, {
       refresh: false,
     });
     expect(cached.ok).toBe(true);
     if (!cached.ok) return;
-    expect(cached.stored).toBe(true);
     expect(cached.files.map((f) => f.path)).toEqual(["a.txt"]);
 
-    const refreshed = await readProjectChanges(paseoAt(dir), "agent-snap-1", null, null, {
-      blockKey: "block-1",
+    const refreshed = await readProjectChanges(paseoAt(dir), "agent-ttl-1", null, null, {
       refresh: true,
     });
     expect(refreshed.ok).toBe(true);
     if (!refreshed.ok) return;
-    expect(refreshed.stored).toBe(false);
     expect(refreshed.files.map((f) => f.path).sort()).toEqual(["a.txt", "b.txt"]);
   });
 
-  it("returns stored snapshots for repeated blockKey commits reads", async () => {
+  it("reuses TTL-cached commits unless refresh is true", async () => {
     const { dir, git, commit } = repo();
     git("checkout", "-q", "-b", "feat/commits");
     commit("c1.txt");
 
-    const first = await readProjectCommits(paseoAt(dir), "agent-snap-2", {
-      blockKey: "commits-block-1",
-      refresh: false,
-    });
+    const first = await readProjectCommits(paseoAt(dir), "agent-ttl-2", { refresh: false });
     expect(first.ok).toBe(true);
     if (!first.ok) return;
-    expect(first.stored).toBe(false);
     expect(first.commits).toHaveLength(1);
 
     commit("c2.txt");
 
-    const cached = await readProjectCommits(paseoAt(dir), "agent-snap-2", {
-      blockKey: "commits-block-1",
-      refresh: false,
-    });
+    const cached = await readProjectCommits(paseoAt(dir), "agent-ttl-2", { refresh: false });
     expect(cached.ok).toBe(true);
     if (!cached.ok) return;
-    expect(cached.stored).toBe(true);
     expect(cached.commits).toHaveLength(1);
+
+    const refreshed = await readProjectCommits(paseoAt(dir), "agent-ttl-2", { refresh: true });
+    expect(refreshed.ok).toBe(true);
+    if (!refreshed.ok) return;
+    expect(refreshed.commits).toHaveLength(2);
   });
 });

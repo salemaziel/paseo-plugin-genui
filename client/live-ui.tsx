@@ -437,24 +437,35 @@ export function SpecBlockView({
   footerLabel?: string;
 }) {
   const [throttledCode, setThrottledCode] = useState(code);
+  const [streamSettled, setStreamSettled] = useState(complete);
   const lastCompileAt = useRef(0);
 
   useEffect(() => {
     if (complete) {
       setThrottledCode(code);
+      setStreamSettled(true);
       return;
     }
+    setStreamSettled(false);
+    const settleId = setTimeout(() => {
+      setStreamSettled(true);
+    }, 1500);
+
     const elapsed = Date.now() - lastCompileAt.current;
+    let compileId: ReturnType<typeof setTimeout> | null = null;
     if (elapsed >= 150) {
       lastCompileAt.current = Date.now();
       setThrottledCode(code);
-      return;
+    } else {
+      compileId = setTimeout(() => {
+        lastCompileAt.current = Date.now();
+        setThrottledCode(code);
+      }, 150 - elapsed);
     }
-    const id = setTimeout(() => {
-      lastCompileAt.current = Date.now();
-      setThrottledCode(code);
-    }, 150 - elapsed);
-    return () => clearTimeout(id);
+    return () => {
+      clearTimeout(settleId);
+      if (compileId !== null) clearTimeout(compileId);
+    };
   }, [code, complete]);
 
   const effectiveCode = complete ? code : throttledCode;
@@ -525,7 +536,7 @@ export function SpecBlockView({
       readText={readText}
       loadAudio={loadAudio}
       playAudio={playAudio}
-      streaming={!complete}
+      streaming={!complete && !streamSettled}
       agentId={agentId}
       blockKey={scope === "gallery" ? null : stateKey}
       theme={theme}

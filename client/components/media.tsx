@@ -238,16 +238,23 @@ export function MapView({ props }: { props: Props }) {
   const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view]);
   const [tileData, setTileData] = useState<ReadonlyMap<string, string>>(new Map());
   const requestedTiles = useRef(new Set<string>());
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let live = true;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     for (const tile of tiles) {
       const k = `${tile.z}/${tile.x}/${tile.y}`;
       if (requestedTiles.current.has(k)) continue;
       requestedTiles.current.add(k);
       void loadTile(tile.z, tile.x, tile.y).then((res) => {
         if (res.ok) {
-          if (live) {
+          if (mountedRef.current) {
             setTileData((prev) => new Map(prev).set(k, res.dataUrl));
           }
         } else {
@@ -255,9 +262,6 @@ export function MapView({ props }: { props: Props }) {
         }
       });
     }
-    return () => {
-      live = false;
-    };
   }, [loadTile, tiles]);
 
   return (
