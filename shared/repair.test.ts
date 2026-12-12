@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compile, evaluate, initialState } from "./core";
-import { repairRequest } from "./fallback";
+import { lastTurnReply, REPAIR_MARKER, repairRequest } from "./fallback";
 
 const noFiles = async () => ({ ok: false as const, error: "no files in this test" });
 
@@ -51,3 +51,29 @@ describe("repairRequest across messages", () => {
     expect(await repairRequest([cutOff, full], noFiles)).toBeNull();
   });
 });
+
+describe("lastTurnReply", () => {
+  const user = (text: string) => ({ type: "user_message", text });
+  const reply = (text: string) => ({ type: "assistant_message", text });
+  const tool = { type: "tool_call" };
+
+  it("returns the replies after the last user message", () => {
+    expect(lastTurnReply([reply("old"), user("hi"), reply("a"), tool, reply("b")], false)).toEqual({
+      repair: false,
+      reply: ["a", "b"],
+    });
+  });
+
+  it("asks for a longer page when a partial window has no user message", () => {
+    expect(lastTurnReply([tool, reply("a"), tool], false)).toBeNull();
+  });
+
+  it("reads a window holding the whole timeline as the turn", () => {
+    expect(lastTurnReply([reply("a")], true)).toEqual({ repair: false, reply: ["a"] });
+  });
+
+  it("flags a turn that answered a repair request", () => {
+    expect(lastTurnReply([user(`${REPAIR_MARKER} fix`), reply("a")], false)).toEqual({ repair: true });
+  });
+});
+

@@ -149,6 +149,31 @@ export const REPAIR_MARKER = "[genui]";
  * The follow-up that asks the agent to rewrite the ```ui blocks of `reply` that fail, or null when they all render.
  * Pass the turn's messages as an array so a fence left open in one cannot swallow the next.
  */
+/** Timeline entries the repair check needs: the user's messages and the agent's replies. */
+export type TurnItem =
+  | { readonly type: "user_message"; readonly text: string }
+  | { readonly type: "assistant_message"; readonly text: string }
+  | { readonly type: string };
+
+/**
+ * The last turn's reply from the tail of a timeline. `whole` says the entries reach the start of the
+ * timeline. Null when they reach neither that nor a user message, so a longer page is needed.
+ * A turn that answered a repair request comes back as `repair`, so a failed fix cannot loop.
+ */
+export function lastTurnReply(
+  items: readonly TurnItem[],
+  whole: boolean,
+): { readonly repair: true } | { readonly repair: false; readonly reply: string[] } | null {
+  const lastUser = items.findLastIndex((item) => item.type === "user_message");
+  if (lastUser < 0 && !whole) return null;
+  const user = items[lastUser];
+  if (user !== undefined && "text" in user && user.text.startsWith(REPAIR_MARKER)) return { repair: true };
+  const reply = items
+    .slice(lastUser + 1)
+    .flatMap((item) => (item.type === "assistant_message" && "text" in item ? [item.text] : []));
+  return { repair: false, reply };
+}
+
 export async function repairRequest(reply: string | string[], load: Loader): Promise<string | null> {
   const fences = (Array.isArray(reply) ? reply : [reply]).flatMap((message) =>
     findFences(message.split("\n")).filter((fence) => fence.language === "ui" && fence.closed),

@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { checkSpec, renderReplyMarkdown, repairRequest, REPAIR_MARKER } from "./shared/fallback";
+import { checkSpec, lastTurnReply, renderReplyMarkdown, repairRequest } from "./shared/fallback";
 import { buildFullInstructions, GENUI_MARKER } from "./shared/instructions";
 import {
   appendDemoRpc,
@@ -71,6 +71,10 @@ Card("Estimate", [
   Button("Go with " + $plan, Send("Go with " + $plan + " (" + $seats + " seats)"), variant: "primary")
 ])`;
 
+/** Timeline entries read after a turn to check its ```ui blocks: a short page first, then the full one. */
+const REPAIR_PAGE_SHORT = 10;
+const REPAIR_PAGE_FULL = 40;
+
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(genuiSettings);
   let webLookupsEnabled = true;
@@ -122,15 +126,21 @@ export default function contribute(server: PluginServerContext) {
     const current = await settings.read();
     if (current.status === "ready" && (!current.values.autoInstructions || !current.values.autoRepair)) return;
     const agent = paseo.agents.ref(event.agent.id);
-    const page = await agent.timeline.refetch({ direction: "tail", limit: 40 });
-    if (page.error) return;
-    const items = page.entries.map((entry) => entry.item);
-    const lastUser = items.findLastIndex((item) => item.type === "user_message");
-    if (lastUser >= 0 && items[lastUser].type === "user_message" && items[lastUser].text.startsWith(REPAIR_MARKER)) return;
-    const reply = items
-      .slice(lastUser + 1)
-      .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
-    const request = await repairRequest(reply, (req) => loadAgentFile(paseo, event.agent.id, req.path, req));
+    // Most turns fit in a short page; only a longer turn needs the full one.
+    let turn: ReturnType<typeof lastTurnReply> = null;
+    for (const limit of [REPAIR_PAGE_SHORT, REPAIR_PAGE_FULL]) {
+      const page = await agent.timeline.refetch({ direction: "tail", limit });
+      if (page.error) return;
+      // A short page that ends early holds the whole timeline. The full page is read as the
+      // turn even without a user message in it, as before.
+      turn = lastTurnReply(
+        page.entries.map((entry) => entry.item),
+        page.entries.length < limit || limit === REPAIR_PAGE_FULL,
+      );
+      if (turn !== null) break;
+    }
+    if (turn === null || turn.repair) return;
+    const request = await repairRequest(turn.reply, (req) => loadAgentFile(paseo, event.agent.id, req.path, req));
     if (request !== null) await agent.send(request);
   });
 
