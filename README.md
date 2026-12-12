@@ -71,6 +71,9 @@ Cards can collect a reply before anything is sent. A button with `Queue(text)` a
 - `/genui [prompt]` — Teach an existing agent the Generative UI component language.
 - `/genui-demo [ComponentName]` — Insert a live interactive Gen-UI block into the current chat (e.g. `/genui-demo Decision` or `/genui-demo Map`).
 - `/genui-gallery` — Open the **Gen-UI Gallery** screen (176 examples across all 88 components, plus a live spec Playground).
+- **Project status** panel — The agent's pull request, commits and changed files in the Explorer. It reads them when opened, after each turn and on Refresh. Open it from the Command Center ("Gen-UI: Open Project Status").
+
+`Changes` and `Commits` cards have **Refresh** and **Keep**. A kept card shows what it showed when kept, across restarts, until you press **Show live**. Kept cards are stored under `$XDG_STATE_HOME/paseo-genui/kept` (default `~/.local/state/paseo-genui/kept`) and removed when the agent is archived.
 
 ## Develop
 

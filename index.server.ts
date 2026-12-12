@@ -17,6 +17,7 @@ import {
   projectCommitsRpc,
   projectEnvironmentRpc,
   projectEnvironmentsRpc,
+  projectKeepRpc,
   projectPatchesRpc,
   projectPullRequestRpc,
   projectThreadsRpc,
@@ -48,6 +49,7 @@ import {
 import {
   clearProjectCaches,
   createProjectReader,
+  keepProjectView,
   readProjectChanges,
   readProjectCommits,
   readProjectEnvironment,
@@ -56,6 +58,7 @@ import {
   readProjectPullRequest,
   readProjectThreads,
 } from "./server/project";
+import { removeKeptForAgent } from "./server/kept";
 import { renderUiTool } from "./server/render-tool";
 import { createWebLookups } from "./server/web/lookups";
 
@@ -131,6 +134,11 @@ export default function contribute(server: PluginServerContext) {
     if (request !== null) await agent.send(request);
   });
 
+  // An archived agent's replies are gone, so the cards it kept go too.
+  server.on("agent.archived", async ({ agent }) => {
+    await removeKeptForAgent(agent.id).catch(() => undefined);
+  });
+
   // render_ui only reads files the plugin may already read and adds UI to the chat, so it needs no prompt.
   server.on("agent.permission_requested", async ({ agent, request }, { paseo }) => {
     if (!/^(mcp__paseo__|paseo\.)render_ui$/.test(request.name)) return;
@@ -196,19 +204,20 @@ export default function contribute(server: PluginServerContext) {
   server.handle(webGeocodeRpc, ({ name, near }) => web.geocode(name, near));
   server.handle(webTileRpc, ({ z, x, y }) => web.tile(z, x, y));
 
-  server.handle(projectChangesRpc, ({ agentId, target, paths, refresh }, { paseo }) =>
-    readProjectChanges(paseo, agentId, target, paths, { refresh }),
+  server.handle(projectChangesRpc, ({ agentId, target, paths, blockKey, refresh }, { paseo }) =>
+    readProjectChanges(paseo, agentId, target, paths, { refresh, blockKey }),
   );
+  server.handle(projectKeepRpc, (input, { paseo }) => keepProjectView(paseo, input.agentId, input));
   server.handle(projectPatchesRpc, ({ agentId, target, paths }, { paseo }) =>
     readProjectPatches(paseo, agentId, target, paths),
   );
-  server.handle(projectCommitsRpc, ({ agentId, refresh }, { paseo }) =>
-    readProjectCommits(paseo, agentId, { refresh }),
+  server.handle(projectCommitsRpc, ({ agentId, blockKey, refresh }, { paseo }) =>
+    readProjectCommits(paseo, agentId, { refresh, blockKey }),
   );
-  server.handle(projectPullRequestRpc, ({ agentId, target }, { paseo }) => {
+  server.handle(projectPullRequestRpc, ({ agentId, target, refresh }, { paseo }) => {
     const parsed = parsePullRequestTarget(target);
     if (!parsed.ok) return { ok: false as const, reason: "invalid" as const, message: parsed.error };
-    return readProjectPullRequest(paseo, agentId, parsed.value);
+    return readProjectPullRequest(paseo, agentId, parsed.value, { refresh });
   });
   server.handle(projectThreadsRpc, ({ agentId, ids }, { paseo }) =>
     readProjectThreads(paseo, agentId, ids),

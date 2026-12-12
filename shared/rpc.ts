@@ -199,9 +199,34 @@ export const projectCommitsRpc = defineRpc({
   output: z.custom<CommitsResult>(),
 });
 
+export const projectKeepRpc = defineRpc({
+  name: "genui.project_keep",
+  input: z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("changes"),
+      agentId: agentIdSchema,
+      blockKey: z.string().min(1).max(512),
+      target: z.string().max(64).nullable(),
+      paths: z.array(z.string().max(1024)).max(MAX_PATH_FILTERS).nullable(),
+      keep: z.boolean(),
+    }),
+    z.object({
+      kind: z.literal("commits"),
+      agentId: agentIdSchema,
+      blockKey: z.string().min(1).max(512),
+      keep: z.boolean(),
+    }),
+  ]),
+  output: z.custom<ChangesResult | CommitsResult>(),
+});
+
 export const projectPullRequestRpc = defineRpc({
   name: "genui.project_pull_request",
-  input: z.object({ agentId: agentIdSchema, target: z.string().max(MAX_PULL_REQUEST_TARGET).nullish() }),
+  input: z.object({
+    agentId: agentIdSchema,
+    target: z.string().max(MAX_PULL_REQUEST_TARGET).nullish(),
+    refresh: z.boolean().optional(),
+  }),
   output: z.custom<PullRequestResult>(),
 });
 

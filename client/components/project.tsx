@@ -1,6 +1,6 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine } from "../../shared/core/acceptance";
 import { readCompare } from "../../shared/core/compare";
@@ -12,6 +12,7 @@ import {
   parsePathFilter,
   parsePullRequestTarget,
   parseThreadIds,
+  relativeTime,
   scopeLabel,
   threadStatusLabel,
   type ChangesResult,
@@ -31,9 +32,51 @@ import { Diff } from "./data";
 
 const CHANGES_ROWS = 50;
 
+/** Refresh, and Keep / Let go for a card in a reply. A kept card shows what it showed when kept. */
+function CardActions({
+  stored,
+  takenAt,
+  canKeep,
+  busy,
+  onRefresh,
+  onKeep,
+}: {
+  stored: boolean;
+  takenAt: number;
+  canKeep: boolean;
+  busy: boolean;
+  onRefresh(): void;
+  onKeep(keep: boolean): void;
+}) {
+  const { theme } = useUiRuntime();
+  const link = { color: busy ? theme.colors.foregroundMuted : theme.colors.accent, fontSize: 12 };
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+      {stored ? <Text style={muted}>Kept {relativeTime(takenAt, Date.now())}</Text> : null}
+      {stored ? null : (
+        <Pressable accessibilityRole="button" disabled={busy} onPress={onRefresh}>
+          <Text style={link}>Refresh</Text>
+        </Pressable>
+      )}
+      {canKeep ? (
+        <Pressable accessibilityRole="button" disabled={busy} onPress={() => onKeep(!stored)}>
+          <Text style={link}>{stored ? "Show live" : "Keep"}</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
 export function Changes({ props }: { props: Props }) {
-  const { theme, agentId, blockKey, streaming } = useUiRuntime();
+  const { theme, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
   const projectRpc = useProjectRpc();
+  const [refreshTick, setRefreshTick] = useState(0);
+  const refreshCount = refreshTick + (refreshSignal ?? 0);
+  // Only the read a Refresh asked for skips the cache, not every later one.
+  const sentRefresh = useRef(refreshCount);
+  const [keepBusy, setKeepBusy] = useState(false);
+  const [keepError, setKeepError] = useState<string | null>(null);
   const rawTarget = optionalText(props.target);
   const pathsKey = JSON.stringify(props.paths ?? null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -50,13 +93,15 @@ export function Changes({ props }: { props: Props }) {
     const parsedTarget = parseChangesTarget(rawTarget);
     if (!parsedTarget.ok || !parsedPaths.ok) return;
     let live = true;
+    const refresh = refreshCount !== sentRefresh.current;
+    sentRefresh.current = refreshCount;
     void projectRpc
       .changes({
         agentId: agentId ?? "gallery",
         target: rawTarget,
         paths: parsedPaths.value ? [...parsedPaths.value] : null,
         blockKey,
-        refresh: false,
+        refresh,
       })
       .then((res) => {
         if (live) setState(res);
@@ -64,7 +109,28 @@ export function Changes({ props }: { props: Props }) {
     return () => {
       live = false;
     };
-  }, [agentId, blockKey, parsedPaths, projectRpc, rawTarget, streaming]);
+  }, [agentId, blockKey, parsedPaths, projectRpc, rawTarget, refreshCount, streaming]);
+
+  const keepChanges = (keep: boolean) => {
+    if (blockKey === null || agentId === null || !parsedPaths.ok) return;
+    setKeepBusy(true);
+    setKeepError(null);
+    void projectRpc
+      .keep({
+        kind: "changes",
+        agentId,
+        blockKey,
+        target: rawTarget,
+        paths: parsedPaths.value ? [...parsedPaths.value] : null,
+        keep,
+      })
+      .then((res) => {
+        if (res.ok && "files" in res) setState(res);
+        else if (!res.ok) setKeepError(res.message);
+      })
+      .catch((cause: unknown) => setKeepError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setKeepBusy(false));
+  };
 
   if (!parsedPaths.ok) return <ErrorLine message={parsedPaths.error} />;
   if (state === null) {
@@ -77,7 +143,7 @@ export function Changes({ props }: { props: Props }) {
   if (!state.ok) return <ErrorLine message={state.message} />;
 
   const totals = changeTotals(state.files);
-  const patchByPath = new Map(state.patches.map((p) => [p.path, p.patch]));
+  const patchByPath = new Map(state.patches.map((p) => [p.path, p]));
   const shownFiles = showAll ? state.files : state.files.slice(0, CHANGES_ROWS);
   const hiddenFiles = state.files.length - shownFiles.length;
 
@@ -101,15 +167,30 @@ export function Changes({ props }: { props: Props }) {
           borderBottomColor: theme.colors.border,
         }}
       >
-        <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600", flexShrink: 1 }}>
           {scopeLabel(state.scope)}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
-          {totals.files} files ·{" "}
-          <Text style={{ color: theme.colors.statusSuccess }}>+{totals.additions}</Text>{" "}
-          <Text style={{ color: theme.colors.statusDanger }}>−{totals.deletions}</Text>
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
+            {totals.files} files ·{" "}
+            <Text style={{ color: theme.colors.statusSuccess }}>+{totals.additions}</Text>{" "}
+            <Text style={{ color: theme.colors.statusDanger }}>−{totals.deletions}</Text>
+          </Text>
+          <CardActions
+            stored={state.stored}
+            takenAt={state.takenAt}
+            canKeep={blockKey !== null && agentId !== null}
+            busy={keepBusy}
+            onRefresh={() => setRefreshTick((n) => n + 1)}
+            onKeep={keepChanges}
+          />
+        </View>
       </View>
+      {keepError !== null ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 12, paddingHorizontal: 10, paddingTop: 6 }}>
+          {keepError}
+        </Text>
+      ) : null}
       {shownFiles.map((file, idx) => {
         const patch = patchByPath.get(file.path);
         const isOpen = expandedFile === file.path;
@@ -138,10 +219,19 @@ export function Changes({ props }: { props: Props }) {
                 <Text style={{ color: theme.colors.statusDanger }}>−{file.deletions}</Text>
               </Text>
             </Pressable>
-            {isOpen && patch ? (
+            {isOpen && patch && !patch.truncated ? (
               <View style={{ paddingHorizontal: 10, paddingBottom: 8 }}>
-                <Diff props={{ patch }} />
+                <Diff props={{ patch: patch.patch }} />
               </View>
+            ) : isOpen &&
+              file.diff === "inline" &&
+              (patch?.truncated ||
+                (state.stored && state.patches.length === 0 && file.additions + file.deletions > 0)) ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingHorizontal: 10, paddingBottom: 8 }}>
+                {patch?.truncated
+                  ? "This diff is too large, or git couldn't produce it in time."
+                  : "This diff wasn't kept with the card."}
+              </Text>
             ) : null}
           </View>
         );
@@ -166,23 +256,45 @@ export function Changes({ props }: { props: Props }) {
 }
 
 export function Commits({ props }: { props: Props }) {
-  const { theme, agentId, blockKey, streaming } = useUiRuntime();
+  const { theme, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const limitParsed = parseCommitLimit(props.limit);
   const [state, setState] = useState<CommitsResult | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const refreshCount = refreshTick + (refreshSignal ?? 0);
+  // Only the read a Refresh asked for skips the cache, not every later one.
+  const sentRefresh = useRef(refreshCount);
+  const [keepBusy, setKeepBusy] = useState(false);
+  const [keepError, setKeepError] = useState<string | null>(null);
 
   useEffect(() => {
     if (streaming || !limitParsed.ok) return;
     let live = true;
+    const refresh = refreshCount !== sentRefresh.current;
+    sentRefresh.current = refreshCount;
     void projectRpc
-      .commits({ agentId: agentId ?? "gallery", blockKey, refresh: false })
+      .commits({ agentId: agentId ?? "gallery", blockKey, refresh })
       .then((res) => {
         if (live) setState(res);
       });
     return () => {
       live = false;
     };
-  }, [agentId, blockKey, limitParsed.ok, projectRpc, streaming]);
+  }, [agentId, blockKey, limitParsed.ok, projectRpc, refreshCount, streaming]);
+
+  const keepCommits = (keep: boolean) => {
+    if (blockKey === null || agentId === null) return;
+    setKeepBusy(true);
+    setKeepError(null);
+    void projectRpc
+      .keep({ kind: "commits", agentId, blockKey, keep })
+      .then((res) => {
+        if (res.ok && "commits" in res) setState(res);
+        else if (!res.ok) setKeepError(res.message);
+      })
+      .catch((cause: unknown) => setKeepError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setKeepBusy(false));
+  };
 
   if (!limitParsed.ok) return <ErrorLine message={limitParsed.error} />;
   if (state === null) {
@@ -216,13 +328,28 @@ export function Commits({ props }: { props: Props }) {
           borderBottomColor: theme.colors.border,
         }}
       >
-        <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600", flexShrink: 1 }}>
           {state.branch ?? "HEAD"} vs {state.base}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          {commits.length} commit{commits.length === 1 ? "" : "s"}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+            {commits.length} commit{commits.length === 1 ? "" : "s"}
+          </Text>
+          <CardActions
+            stored={state.stored}
+            takenAt={state.takenAt}
+            canKeep={blockKey !== null && agentId !== null}
+            busy={keepBusy}
+            onRefresh={() => setRefreshTick((n) => n + 1)}
+            onKeep={keepCommits}
+          />
+        </View>
       </View>
+      {keepError !== null ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 12, paddingHorizontal: 10, paddingTop: 6 }}>
+          {keepError}
+        </Text>
+      ) : null}
       {commits.map((c, idx) => (
         <View
           key={c.sha}
@@ -251,23 +378,35 @@ export function Commits({ props }: { props: Props }) {
 }
 
 export function PullRequest({ props }: { props: Props }) {
-  const { theme, agentId, streaming } = useUiRuntime();
+  const { theme, agentId, streaming, refreshSignal } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const rawTarget = optionalText(props.target);
   const parsedTarget = parsePullRequestTarget(rawTarget);
   const [state, setState] = useState<PullRequestResult | null>(null);
 
+  // A new agent or target starts from "Reading…"; a refresh keeps the card until the answer arrives.
+  const requestKey = `${agentId ?? ""}|${rawTarget ?? ""}`;
+  const shownFor = useRef(requestKey);
+  const sentRefresh = useRef(refreshSignal ?? 0);
+
   useEffect(() => {
     if (streaming || !parsePullRequestTarget(rawTarget).ok) return;
     let live = true;
-    setState(null);
-    void projectRpc.pullRequest({ agentId: agentId ?? "gallery", target: rawTarget }).then((res) => {
-      if (live) setState(res);
-    });
+    if (shownFor.current !== requestKey) {
+      shownFor.current = requestKey;
+      setState(null);
+    }
+    const refresh = (refreshSignal ?? 0) !== sentRefresh.current;
+    sentRefresh.current = refreshSignal ?? 0;
+    void projectRpc
+      .pullRequest({ agentId: agentId ?? "gallery", target: rawTarget, refresh })
+      .then((res) => {
+        if (live) setState(res);
+      });
     return () => {
       live = false;
     };
-  }, [agentId, projectRpc, rawTarget, streaming]);
+  }, [agentId, projectRpc, rawTarget, refreshSignal, requestKey, streaming]);
 
   if (!parsedTarget.ok) return <ErrorLine message={parsedTarget.error} />;
   if (state === null) {

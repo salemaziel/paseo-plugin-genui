@@ -17,7 +17,9 @@ import {
   type ChangesResult,
   type ChangesScope,
   type ChangesTarget,
+  type ChangesView,
   type CommitsResult,
+  type CommitsView,
   type EnvironmentsResult,
   type FilePatch,
   type MissingThread,
@@ -34,6 +36,7 @@ import {
 } from "../shared/core/project";
 import { lastMessage } from "../shared/core/thread-activity";
 import { resolveAgentCwd } from "./data-source";
+import { keptPath, readKept, removeKept, writeKept } from "./kept";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -45,6 +48,12 @@ const MAX_AUTO_THREADS = 25;
 const MAX_TTL_ENTRIES = 200;
 const MAX_TTL_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_CACHE_BYTES = 4 * 1024 * 1024;
+const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+/** A patch run can be larger than the rest; past this it fails and the files show without diffs. */
+const PATCH_MAX_BUFFER = 16 * 1024 * 1024;
+/** One file's diff past this is left out (shown as too large), as are diffs past the whole budget. */
+const MAX_PATCH_CHARS = 256 * 1024;
+const MAX_PATCHES_CHARS = 2 * 1024 * 1024;
 
 const GIT_BRANCHES_TTL_MS = 10_000;
 const CHANGES_TTL_MS = 10_000;
@@ -157,12 +166,13 @@ function failure(reason: ProjectFailure["reason"], message: string): ProjectFail
 async function runGit(
   cwd: string,
   args: readonly string[],
+  maxBuffer = GIT_MAX_BUFFER,
 ): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
   return limitGit(async () => {
     try {
       const { stdout } = await execFileAsync("git", [...args], {
         cwd,
-        maxBuffer: 8 * 1024 * 1024,
+        maxBuffer,
         timeout: 10_000,
       });
       return { ok: true, stdout };
@@ -581,7 +591,7 @@ export async function readProjectChanges(
   agentId: string,
   rawTarget: string | null,
   rawPaths: readonly string[] | null,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; blockKey?: string | null } = {},
 ): Promise<ChangesResult> {
   const parsedTarget = parseChangesTarget(rawTarget);
   if (!parsedTarget.ok) return failure("invalid", parsedTarget.error);
@@ -592,10 +602,17 @@ export async function readProjectChanges(
 
   if (isSyntheticGalleryAgent(agentId)) return demoChanges(target, filter);
 
+  if (options.blockKey) {
+    const kept = await readKept<ChangesView>(keptPath(agentId, "changes", options.blockKey, changesRequestKey(rawTarget, filter)));
+    if (kept !== null) return kept;
+  }
+
   const cwd = await resolveAgentCwd(paseo, agentId);
   if (!cwd) return demoChanges(target, filter);
 
   const cacheKey = `changes:${cwd}|${rawTarget ?? ""}|${JSON.stringify(filter)}`;
+  // A failed patch run (a timeout, or past the buffer) is not cached, so the next read tries again.
+  let patchFailed = false;
   return cachedCall(
     cacheKey,
     CHANGES_TTL_MS,
@@ -604,7 +621,7 @@ export async function readProjectChanges(
       if (!gitInfo.ok) return gitInfo;
 
       let diffArgs: string[];
-      let numstatArgs: string[];
+      let listArgs: string[];
       let scope: ChangesScope;
 
       if (target.kind === "commit") {
@@ -615,14 +632,14 @@ export async function readProjectChanges(
           subject: subj.ok ? subj.stdout.trim() || null : null,
         };
         diffArgs = ["show", "--format=", "--unified=3", target.sha];
-        numstatArgs = ["show", "--format=", "--numstat", "--find-renames", target.sha];
+        listArgs = ["show", "--format=", target.sha];
       } else if (target.kind === "uncommitted" || gitInfo.checkout === "unborn" || gitInfo.branch === gitInfo.base) {
         scope =
           target.kind === "uncommitted" || gitInfo.checkout === "unborn"
             ? { kind: "uncommitted", branch: gitInfo.branch, unborn: gitInfo.checkout === "unborn" }
             : { kind: "branch", branch: gitInfo.branch, head: gitInfo.head, base: gitInfo.base, onBase: true };
         diffArgs = ["diff", "HEAD", "--unified=3"];
-        numstatArgs = ["diff", "HEAD", "--numstat", "--find-renames"];
+        listArgs = ["diff", "HEAD"];
       } else {
         scope = {
           kind: "branch",
@@ -632,60 +649,36 @@ export async function readProjectChanges(
           onBase: false,
         };
         diffArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--unified=3"];
-        numstatArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--numstat", "--find-renames"];
+        listArgs = ["diff", `${gitInfo.baseRef}...HEAD`];
       }
 
-      if (filter !== null && filter.length > 0) {
-        diffArgs = [...diffArgs, "--", ...toRootLiteralPathspecs(filter)];
-      }
+      // The listing stays unfiltered: git applies a pathspec before pairing renames, so a filtered
+      // listing would show a renamed file as added. The patch run, the large one, is filtered.
+      const listRes = await runGit(cwd, [...listArgs, "--raw", "--numstat", "--find-renames", "-z"]);
+      if (!listRes.ok) return failure("unavailable", listRes.error);
 
-      const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
-        runGit(cwd, numstatArgs),
-        runGit(cwd, [numstatArgs[0]!, ...numstatArgs.slice(1).map((a) => (a === "--numstat" ? "--name-status" : a))]),
-        runGit(cwd, diffArgs),
-      ]);
-
-      if (!numstatRes.ok) return failure("unavailable", numstatRes.error);
-
-      const kindByPath = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
-      if (nameStatusRes.ok) {
-        for (const line of nameStatusRes.stdout.split("\n")) {
-          if (!line.trim()) continue;
-          const parts = line.split("\t");
-          const code = parts[0] ?? "M";
-          if ((code.startsWith("R") || code.startsWith("C")) && parts.length >= 3) {
-            kindByPath.set(parts[2]!, { kind: mapStatusChar(code), previousPath: parts[1]! });
-          } else if (parts[1]) {
-            kindByPath.set(parts[1], { kind: mapStatusChar(code), previousPath: null });
-          }
-        }
-      }
-
-      const allFiles: ChangedFile[] = [];
-      for (const line of numstatRes.stdout.split("\n")) {
-        if (!line.trim()) continue;
-        const [addStr, delStr, rawPath] = line.split("\t");
-        if (!rawPath) continue;
-        const binary = addStr === "-" || delStr === "-";
-        const additions = binary ? 0 : Number(addStr) || 0;
-        const deletions = binary ? 0 : Number(delStr) || 0;
-        const meta = kindByPath.get(rawPath) ?? { kind: "modified" as const, previousPath: null };
-        allFiles.push({
-          path: rawPath,
-          previousPath: meta.previousPath,
-          kind: meta.kind,
-          additions,
-          deletions,
-          untracked: false,
-          diff: binary ? "binary" : "inline",
-        });
-      }
-
+      const allFiles = parseRawNumstat(listRes.stdout);
       const files = allFiles.filter(
         (f) => matchesPathFilter(f.path, filter) || (f.previousPath !== null && matchesPathFilter(f.previousPath, filter)),
       );
-      const patches = parseUnifiedPatches(patchRes.ok ? patchRes.stdout : "").filter((p) =>
-        files.some((f) => f.path === p.path),
+      let patchRes: Awaited<ReturnType<typeof runGit>> = { ok: true, stdout: "" };
+      if (files.some((f) => f.diff === "inline")) {
+        // Both sides of a rename go in, so git still pairs them in the patch.
+        const pathspecs =
+          filter !== null && filter.length > 0
+            ? [
+                "--",
+                ...toRootLiteralPathspecs([
+                  ...new Set([...filter, ...files.flatMap((f) => (f.previousPath === null ? [] : [f.previousPath, f.path]))]),
+                ]),
+              ]
+            : [];
+        patchRes = await runGit(cwd, [...diffArgs, ...pathspecs], PATCH_MAX_BUFFER);
+      }
+      patchFailed = !patchRes.ok;
+      const patches = limitPatches(
+        files,
+        patchRes.ok ? parseUnifiedPatches(patchRes.stdout) : null,
       );
 
       return {
@@ -701,9 +694,87 @@ export async function readProjectChanges(
         stored: false,
       };
     },
-    (res) => res.ok,
+    (res) => res.ok && !patchFailed,
     Boolean(options.refresh),
   );
+}
+
+/**
+ * Parses `git diff --raw --numstat --find-renames -z`: the raw records give each file's change kind
+ * and old path, the numstat records its line counts. NUL-separated, so renamed and odd paths stay whole.
+ */
+export function parseRawNumstat(stdout: string): ChangedFile[] {
+  const tokens = stdout.split("\0");
+  const kinds = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
+  const counts = new Map<string, { additions: number; deletions: number; binary: boolean }>();
+  const order: string[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const token = (tokens[index] ?? "").replace(/^\n+/, "");
+    if (token.startsWith(":")) {
+      const code = token.split(" ").pop() ?? "M";
+      const twoPaths = code.startsWith("R") || code.startsWith("C");
+      const previousPath = twoPaths ? (tokens[index + 1] ?? null) : null;
+      const filePath = tokens[index + (twoPaths ? 2 : 1)];
+      index += twoPaths ? 3 : 2;
+      if (!filePath) continue;
+      if (!kinds.has(filePath) && !counts.has(filePath)) order.push(filePath);
+      kinds.set(filePath, { kind: mapStatusChar(code), previousPath });
+      continue;
+    }
+    const numstat = /^(-|\d+)\t(-|\d+)\t([\s\S]*)$/.exec(token);
+    if (numstat === null) {
+      index += 1;
+      continue;
+    }
+    // A rename prints an empty path here, then the old and new paths as their own tokens.
+    const filePath = numstat[3] === "" ? tokens[index + 2] : numstat[3];
+    index += numstat[3] === "" ? 3 : 1;
+    if (!filePath) continue;
+    const binary = numstat[1] === "-" || numstat[2] === "-";
+    if (!kinds.has(filePath) && !counts.has(filePath)) order.push(filePath);
+    counts.set(filePath, {
+      additions: binary ? 0 : Number(numstat[1]) || 0,
+      deletions: binary ? 0 : Number(numstat[2]) || 0,
+      binary,
+    });
+  }
+  return order.map((filePath) => {
+    const meta = kinds.get(filePath) ?? { kind: "modified" as const, previousPath: null };
+    const count = counts.get(filePath) ?? { additions: 0, deletions: 0, binary: false };
+    return {
+      path: filePath,
+      previousPath: meta.previousPath,
+      kind: meta.kind,
+      additions: count.additions,
+      deletions: count.deletions,
+      untracked: false,
+      diff: count.binary ? "binary" : "inline",
+    };
+  });
+}
+
+/**
+ * Keeps the listed files' patches within the size budget. A diff left out stays as an empty,
+ * truncated patch so the card can say it is too large; null (the patch run failed) leaves out all.
+ */
+export function limitPatches(files: readonly ChangedFile[], parsed: readonly FilePatch[] | null): FilePatch[] {
+  if (parsed === null) {
+    return files.filter((f) => f.diff === "inline").map((f) => ({ path: f.path, patch: "", truncated: true }));
+  }
+  const listed = new Set(files.map((f) => f.path));
+  let budget = MAX_PATCHES_CHARS;
+  const kept: FilePatch[] = [];
+  for (const patch of parsed) {
+    if (!listed.has(patch.path)) continue;
+    if (patch.patch.length > MAX_PATCH_CHARS || patch.patch.length > budget) {
+      kept.push({ path: patch.path, patch: "", truncated: true });
+      continue;
+    }
+    budget -= patch.patch.length;
+    kept.push(patch);
+  }
+  return kept;
 }
 
 function parseUnifiedPatches(rawDiff: string): FilePatch[] {
@@ -741,9 +812,14 @@ export async function readProjectPatches(
 export async function readProjectCommits(
   paseo: PaseoApi,
   agentId: string,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; blockKey?: string | null } = {},
 ): Promise<CommitsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoCommits();
+
+  if (options.blockKey) {
+    const kept = await readKept<CommitsView>(keptPath(agentId, "commits", options.blockKey, ""));
+    if (kept !== null) return kept;
+  }
 
   const cwd = await resolveAgentCwd(paseo, agentId);
   if (!cwd) return demoCommits();
@@ -805,10 +881,54 @@ export async function readProjectCommits(
   );
 }
 
+function changesRequestKey(rawTarget: string | null, filter: readonly string[] | null): string {
+  return `${rawTarget ?? ""}|${JSON.stringify(filter)}`;
+}
+
+export type KeepRequest =
+  | { kind: "changes"; blockKey: string; target: string | null; paths: readonly string[] | null; keep: boolean }
+  | { kind: "commits"; blockKey: string; keep: boolean };
+
+/**
+ * Keeps a card's current result for its reply, or lets it go live again. A kept card shows what it
+ * showed when kept, across restarts, until it is let go.
+ */
+export async function keepProjectView(
+  paseo: PaseoApi,
+  agentId: string,
+  request: KeepRequest,
+): Promise<ChangesResult | CommitsResult> {
+  // Only a real checkout is kept: without one the cards show demo data.
+  if (isSyntheticGalleryAgent(agentId) || !(await resolveAgentCwd(paseo, agentId))) {
+    return failure("no-environment", "This agent has no checkout to keep changes from.");
+  }
+  if (request.kind === "changes") {
+    const parsedPaths = parsePathFilter(request.paths);
+    if (!parsedPaths.ok) return failure("invalid", parsedPaths.error);
+    const file = keptPath(agentId, "changes", request.blockKey, changesRequestKey(request.target, parsedPaths.value));
+    if (!request.keep) {
+      await removeKept(file);
+      return readProjectChanges(paseo, agentId, request.target, request.paths);
+    }
+    const live = await readProjectChanges(paseo, agentId, request.target, request.paths);
+    if (!live.ok) return live;
+    return (await writeKept(file, live)) ?? failure("unavailable", "These changes are too large to keep.");
+  }
+  const file = keptPath(agentId, "commits", request.blockKey, "");
+  if (!request.keep) {
+    await removeKept(file);
+    return readProjectCommits(paseo, agentId);
+  }
+  const live = await readProjectCommits(paseo, agentId);
+  if (!live.ok) return live;
+  return (await writeKept(file, live)) ?? failure("unavailable", "These commits are too large to keep.");
+}
+
 export async function readProjectPullRequest(
   paseo: PaseoApi,
   agentId: string,
   target: PullRequestTarget = { kind: "branch" },
+  options: { refresh?: boolean } = {},
 ): Promise<PullRequestResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoPullRequest();
   const cwd = await resolveAgentCwd(paseo, agentId);
@@ -948,6 +1068,7 @@ export async function readProjectPullRequest(
       }
     },
     (res) => res.ok,
+    Boolean(options.refresh),
   );
 }
 

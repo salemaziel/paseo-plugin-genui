@@ -17,6 +17,7 @@ import {
   GalleryWorkspacePanel,
 } from "./client/gallery";
 import { TimelineBlockItem, TimelineTextItem } from "./client/live-ui";
+import { ProjectStatusPanel } from "./client/project-panel";
 import { registerQueuePills } from "./client/queue-pill";
 import { GenUiSettingsScreen } from "./client/settings";
 
@@ -86,6 +87,25 @@ export default function contribute(client: PluginClientContext) {
         onOpenSettings={() => client.openSettings("preferences")}
       />
     ),
+  });
+
+  client.addAgentPanel({
+    id: "project-status",
+    title: "Project status",
+    icon: "GitBranch",
+    locations: ["explorer", "workspace"],
+    Component: ProjectStatusPanel,
+  });
+
+  client.addCommandCenterItem({
+    id: "open-project-status",
+    title: "Gen-UI: Open Project Status",
+    icon: "GitBranch",
+    keywords: ["genui", "project", "branch", "changes", "commits", "pull request", "status"],
+    context: "agent",
+    onSelect({ openPanel }) {
+      openPanel("project-status", { location: "explorer" });
+    },
   });
 
   client.addSettingsScreen({

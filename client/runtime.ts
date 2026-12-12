@@ -34,6 +34,8 @@ export interface UiRuntime {
   streaming?: boolean;
   agentId: string | null;
   blockKey: string | null;
+  /** Bumped by a host (the Project status panel) to make project cards read fresh. */
+  refreshSignal?: number;
   theme: PluginTheme;
   compact: boolean;
   platform: "ios" | "android" | "web";

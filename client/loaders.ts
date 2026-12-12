@@ -19,6 +19,7 @@ import {
   loadImageRpc,
   projectChangesRpc,
   projectCommitsRpc,
+  projectKeepRpc,
   projectEnvironmentRpc,
   projectEnvironmentsRpc,
   projectPatchesRpc,
@@ -328,6 +329,7 @@ export function useProjectRpc() {
   const changes = useRpc(projectChangesRpc);
   const patches = useRpc(projectPatchesRpc);
   const commits = useRpc(projectCommitsRpc);
+  const keep = useRpc(projectKeepRpc);
   const pullRequest = useRpc(projectPullRequestRpc);
   const threads = useRpc(projectThreadsRpc);
   const environments = useRpc(projectEnvironmentsRpc);
@@ -342,7 +344,8 @@ export function useProjectRpc() {
         blockKey: string | null;
         refresh: boolean;
       }): Promise<ChangesResult> => {
-        const key = `changes:${input.agentId}|${input.target ?? ""}|${JSON.stringify(input.paths)}`;
+        // Keyed by block too: a kept card must not share a live card's answer. The daemon still runs git once.
+        const key = `changes:${input.agentId}|${input.blockKey ?? ""}|${input.target ?? ""}|${JSON.stringify(input.paths)}`;
         return dedupProjectCall(key, () => changes(input), input.refresh);
       },
       patches: (input: {
@@ -355,11 +358,16 @@ export function useProjectRpc() {
         blockKey: string | null;
         refresh: boolean;
       }): Promise<CommitsResult> => {
-        const key = `commits:${input.agentId}`;
+        const key = `commits:${input.agentId}|${input.blockKey ?? ""}`;
         return dedupProjectCall(key, () => commits(input), input.refresh);
       },
-      pullRequest: (input: { agentId: string; target: string | null }): Promise<PullRequestResult> =>
-        dedupProjectCall(`pr:${input.agentId}|${input.target ?? ""}`, () => pullRequest(input)),
+      keep: (
+        input:
+          | { kind: "changes"; agentId: string; blockKey: string; target: string | null; paths: string[] | null; keep: boolean }
+          | { kind: "commits"; agentId: string; blockKey: string; keep: boolean },
+      ): Promise<ChangesResult | CommitsResult> => keep(input),
+      pullRequest: (input: { agentId: string; target: string | null; refresh?: boolean }): Promise<PullRequestResult> =>
+        dedupProjectCall(`pr:${input.agentId}|${input.target ?? ""}`, () => pullRequest(input), Boolean(input.refresh)),
       threads: (input: { agentId: string; ids: string[] | null }): Promise<ThreadsResult> =>
         dedupProjectCall(`threads:${input.agentId}|${JSON.stringify(input.ids)}`, () => threads(input)),
       environments: (input: { agentId: string }): Promise<EnvironmentsResult> =>
@@ -369,6 +377,6 @@ export function useProjectRpc() {
         environmentId: string;
       }): Promise<EnvironmentDetailResult> => environment(input),
     }),
-    [changes, commits, environment, environments, patches, pullRequest, threads],
+    [changes, commits, environment, environments, keep, patches, pullRequest, threads],
   );
 }
