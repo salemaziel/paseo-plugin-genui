@@ -717,7 +717,8 @@ export function parseRawNumstat(stdout: string): ChangedFile[] {
   let index = 0;
   while (index < tokens.length) {
     const token = (tokens[index] ?? "").replace(/^\n+/, "");
-    if (/^:[0-7]{6} /.test(token)) {
+    // Merge commits print combined records with one colon per parent ("::100644 ...").
+    if (/^:+[0-7]{6} /.test(token)) {
       const code = token.split(" ").pop() ?? "M";
       const twoPaths = code.startsWith("R") || code.startsWith("C");
       const previousPath = twoPaths ? (tokens[index + 1] ?? null) : null;

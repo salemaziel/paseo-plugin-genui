@@ -345,6 +345,15 @@ describe("parseRawNumstat", () => {
   });
 });
 
+describe("parseRawNumstat on a merge", () => {
+  it("reads the change kind from combined (::) records", () => {
+    const out = ["2\t0\tadded.ts", "::000000 000000 100644 000 000 abc AA", "added.ts", ""].join("\0");
+    expect(parseRawNumstat(out)).toEqual([
+      { path: "added.ts", previousPath: null, kind: "added", additions: 2, deletions: 0, untracked: false, diff: "inline" },
+    ]);
+  });
+});
+
 describe("limitPatches", () => {
   const file = (path: string) => ({
     path, previousPath: null, kind: "modified" as const, additions: 1, deletions: 0, untracked: false, diff: "inline" as const,

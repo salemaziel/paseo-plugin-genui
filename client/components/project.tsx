@@ -81,6 +81,9 @@ function useKeepableCard<T extends { ok: true } | { ok: false; message: string }
   const [keepError, setKeepError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const reqIdRef = useRef(0);
+  // Which request set each busy flag: a superseded request still clears the flag it set.
+  const refreshOwner = useRef(0);
+  const keepOwner = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -94,6 +97,7 @@ function useKeepableCard<T extends { ok: true } | { ok: false; message: string }
     const refresh = refreshCount !== sentRefresh.current;
     sentRefresh.current = refreshCount;
     if (refresh) {
+      refreshOwner.current = reqId;
       setRefreshing(true);
       setKeepError(null);
     }
@@ -111,12 +115,13 @@ function useKeepableCard<T extends { ok: true } | { ok: false; message: string }
         }
       })
       .finally(() => {
-        if (mountedRef.current && reqIdRef.current === reqId) setRefreshing(false);
+        if (mountedRef.current && refreshOwner.current === reqId) setRefreshing(false);
       });
   };
 
   const runKeep = (save: () => Promise<T | { ok: false; message: string } | null>) => {
     const reqId = ++reqIdRef.current;
+    keepOwner.current = reqId;
     setKeepBusy(true);
     setKeepError(null);
     void save()
@@ -131,7 +136,7 @@ function useKeepableCard<T extends { ok: true } | { ok: false; message: string }
         }
       })
       .finally(() => {
-        if (mountedRef.current && reqIdRef.current === reqId) setKeepBusy(false);
+        if (mountedRef.current && keepOwner.current === reqId) setKeepBusy(false);
       });
   };
 
