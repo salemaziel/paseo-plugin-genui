@@ -15,6 +15,7 @@ export type MessageSegment =
     };
 
 export function segmentMessage(text: string, phase: "streaming" | "complete"): MessageSegment[] {
+  if (!text.includes("```") && !text.includes("~~~")) return [{ kind: "text", text }];
   const lines = text.split("\n");
   const allFences = findFences(lines);
   const uiFences = allFences.filter((fence) => fence.language === "ui" || fence.language === "app");
@@ -50,6 +51,7 @@ export function splitTimelineMessage(
   phase: "streaming" | "complete",
   messageId?: string,
 ): { items: PluginTimelineItem[] } | undefined {
+  if (!text.includes("```") && !text.includes("~~~")) return undefined;
   const segments = segmentMessage(text, phase);
   if (!segments.some((segment) => segment.kind === "fence")) return undefined;
 
