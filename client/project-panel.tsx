@@ -15,13 +15,15 @@ export function ProjectStatusPanel(props: PluginAgentPanelProps) {
   const { theme } = props;
   const status = useAgent(agentId, (agent) => agent.status);
   const [refreshSignal, setRefreshSignal] = useState(0);
-  const previousStatus = useRef(status);
+  const previousStatus = useRef({ agentId, status });
 
   useEffect(() => {
     const previous = previousStatus.current;
-    previousStatus.current = status;
-    if (previous === "running" && status === "idle") setRefreshSignal((n) => n + 1);
-  }, [status]);
+    previousStatus.current = { agentId, status };
+    if (previous.agentId === agentId && previous.status === "running" && status !== "running") {
+      setRefreshSignal((n) => n + 1);
+    }
+  }, [agentId, status]);
 
   const runtime = useMemo<UiRuntime>(
     () => ({

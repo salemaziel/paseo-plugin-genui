@@ -103,7 +103,9 @@ export default function contribute(server: PluginServerContext) {
     return found.ok ? found.image : null;
   };
 
-  server.before("agent.create", async ({ request }) => {
+  const cleanups: Array<() => void> = [];
+
+  cleanups.push(server.before("agent.create", async ({ request }) => {
     const current = await settings.read();
     if (current.status === "ready" && !current.values.autoInstructions) return;
     const webOn = current.status === "ready" ? current.values.webLookups : true;
@@ -117,11 +119,11 @@ export default function contribute(server: PluginServerContext) {
         systemPrompt: [existing, buildFullInstructions(webOn, extraFolders)].filter(Boolean).join("\n\n"),
       },
     };
-  });
+  }));
 
   // A ```ui block that fails shows the user an error box. Send the errors back so the
   // agent rewrites the block; one attempt per user message, so a failed fix cannot loop.
-  server.on("agent.turn_ended", async (event, { paseo }) => {
+  cleanups.push(server.on("agent.turn_ended", async (event, { paseo }) => {
     if (event.outcome.kind !== "completed" || event.agent.parentAgentId) return;
     const current = await settings.read();
     if (current.status === "ready" && (!current.values.autoInstructions || !current.values.autoRepair)) return;
@@ -142,20 +144,20 @@ export default function contribute(server: PluginServerContext) {
     if (turn === null || turn.repair) return;
     const request = await repairRequest(turn.reply, (req) => loadAgentFile(paseo, event.agent.id, req.path, req));
     if (request !== null) await agent.send(request);
-  });
+  }));
 
   // An archived agent's replies are gone, so the cards it kept go too.
-  server.on("agent.archived", async ({ agent }) => {
+  cleanups.push(server.on("agent.archived", async ({ agent }) => {
     await removeKeptForAgent(agent.id).catch(() => undefined);
-  });
+  }));
 
   // render_ui only reads files the plugin may already read and adds UI to the chat, so it needs no prompt.
-  server.on("agent.permission_requested", async ({ agent, request }, { paseo }) => {
+  cleanups.push(server.on("agent.permission_requested", async ({ agent, request }, { paseo }) => {
     if (!/^(mcp__paseo__|paseo\.)render_ui$/.test(request.name)) return;
     await paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: { behavior: "allow" } });
-  });
+  }));
 
-  server.before("agent.session_open", async ({ request }) => {
+  cleanups.push(server.before("agent.session_open", async ({ request }) => {
     const current = await settings.read();
     const renderTool = current.status !== "ready" || current.values.autoInstructions;
     const storageDir = agentStorageDir(request.agentId);
@@ -169,7 +171,7 @@ export default function contribute(server: PluginServerContext) {
         PASEO_THREAD_STORAGE: storageDir,
       },
     };
-  });
+  }));
 
   server.handle(loadDataRpc, ({ agentId, path, raw }, { paseo }) =>
     loadAgentFile(paseo, agentId, path, { raw }),
@@ -269,6 +271,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    for (const cleanup of cleanups) cleanup();
     unsubscribeSettings();
     clearProjectCaches();
   };

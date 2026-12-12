@@ -28,7 +28,10 @@ export function keptPath(agentId: string, kind: KeptKind, blockKey: string, requ
   return path.join(keptAgentDir(agentId), `${hashed(`${kind}\0${blockKey}\0${requestKey}`)}.json`);
 }
 
-export async function readKept<T extends { ok: true; stored: boolean }>(file: string): Promise<T | null> {
+export async function readKept<T extends { ok: true; stored: boolean }>(
+  file: string,
+  kind: KeptKind,
+): Promise<T | null> {
   let raw: string;
   try {
     raw = await readFile(file, "utf8");
@@ -38,10 +41,19 @@ export async function readKept<T extends { ok: true; stored: boolean }>(file: st
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (typeof parsed !== "object" || parsed === null || parsed.ok !== true) return null;
+    if (typeof parsed.takenAt !== "number" || !Number.isFinite(parsed.takenAt)) return null;
     // A file from another version, or edited by hand, is ignored rather than crashing the card.
-    const changesShape = Array.isArray(parsed.files) && Array.isArray(parsed.patches) && typeof parsed.scope === "object";
-    const commitsShape = Array.isArray(parsed.commits);
-    if (!changesShape && !commitsShape) return null;
+    const valid =
+      kind === "changes"
+        ? Array.isArray(parsed.files) &&
+          Array.isArray(parsed.patches) &&
+          typeof parsed.scope === "object" &&
+          parsed.scope !== null
+        : Array.isArray(parsed.commits);
+    if (!valid) return null;
+    if (kind === "changes") {
+      return { ...(parsed as unknown as T), stored: true, livePatches: false };
+    }
     return { ...(parsed as unknown as T), stored: true };
   } catch {
     return null;
@@ -53,7 +65,10 @@ export async function readKept<T extends { ok: true; stored: boolean }>(file: st
  * Returns the view as kept, or null when even that is too large.
  */
 export async function writeKept<T extends { ok: true; stored: boolean }>(file: string, view: T): Promise<T | null> {
-  let kept: T = { ...view, stored: true };
+  let kept: T =
+    "livePatches" in view
+      ? ({ ...view, stored: true, livePatches: false } as T)
+      : { ...view, stored: true };
   let json = JSON.stringify(kept);
   if (Buffer.byteLength(json, "utf8") > MAX_KEPT_BYTES && "patches" in kept) {
     kept = { ...kept, patches: [], livePatches: false };

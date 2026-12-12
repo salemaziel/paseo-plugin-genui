@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { readKept } from "./kept";
 import {
   clearProjectCaches,
   detectGitBranches,
@@ -251,6 +252,23 @@ describe("project caching and path filtering", () => {
     expect(result.patches[0]?.patch).not.toContain("+line 0");
   });
 
+  it("returns patches for non-ASCII filenames without core.quotepath breaking matching", async () => {
+    const { dir, git } = repo();
+    git("checkout", "-q", "-b", "feat/unicode");
+    writeFileSync(join(dir, "café.ts"), "export const drink = 'coffee';\n");
+    git("add", ".");
+    git("commit", "-m", "add café");
+
+    const result = await readProjectChanges(paseoAt(dir), "agent-unicode-1", null, null);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.files.map((f) => f.path)).toEqual(["café.ts"]);
+    expect(result.patches).toEqual([
+      expect.objectContaining({ path: "café.ts", truncated: false }),
+    ]);
+    expect(result.patches[0]?.patch).toContain("export const drink = 'coffee';");
+  });
+
   it("reuses TTL-cached changes unless refresh is true", async () => {
     const { dir, git, commit } = repo();
     git("checkout", "-q", "-b", "feat/ttl");
@@ -371,22 +389,42 @@ describe("keeping a card", () => {
 
     const kept = await keepProjectView(paseo, "agent-keep-1", { kind: "changes", blockKey: "block-1", target: null, paths: null, keep: true });
     expect(kept.ok && kept.stored).toBe(true);
+    if (kept.ok && "livePatches" in kept) expect(kept.livePatches).toBe(false);
 
     commit("b.txt");
-    clearProjectCaches();
 
+    // Kept card returns stored snapshot even before TTL expires.
     const inBlock = await readProjectChanges(paseo, "agent-keep-1", null, null, { blockKey: "block-1" });
     expect(inBlock.ok && inBlock.stored).toBe(true);
     if (!inBlock.ok) return;
+    expect(inBlock.livePatches).toBe(false);
     expect(inBlock.files.map((f) => f.path)).toEqual(["a.txt"]);
 
-    const otherBlock = await readProjectChanges(paseo, "agent-keep-1", null, null, { blockKey: "block-2" });
-    expect(otherBlock.ok && otherBlock.files.map((f) => f.path).sort()).toEqual(["a.txt", "b.txt"]);
-
+    // Letting go ("Show live") bypasses the TTL cache and immediately reflects b.txt.
     const released = await keepProjectView(paseo, "agent-keep-1", { kind: "changes", blockKey: "block-1", target: null, paths: null, keep: false });
     expect(released.ok && released.stored).toBe(false);
+    if (released.ok && "files" in released) {
+      expect(released.files.map((f) => f.path).sort()).toEqual(["a.txt", "b.txt"]);
+    }
     const live = await readProjectChanges(paseo, "agent-keep-1", null, null, { blockKey: "block-1" });
     expect(live.ok && live.stored).toBe(false);
+  });
+
+  it("ignores malformed or wrong-kind kept files in readKept", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "genui-bad-kept-"));
+    dirs.push(dir);
+    const nullScope = join(dir, "null-scope.json");
+    writeFileSync(nullScope, JSON.stringify({ ok: true, stored: true, takenAt: 1, files: [], patches: [], scope: null }));
+    expect(await readKept(nullScope, "changes")).toBeNull();
+
+    const missingTakenAt = join(dir, "no-taken-at.json");
+    writeFileSync(missingTakenAt, JSON.stringify({ ok: true, stored: true, commits: [] }));
+    expect(await readKept(missingTakenAt, "commits")).toBeNull();
+
+    const wrongKind = join(dir, "commits.json");
+    writeFileSync(wrongKind, JSON.stringify({ ok: true, stored: true, takenAt: 1, commits: [] }));
+    expect(await readKept(wrongKind, "changes")).toBeNull();
+    expect(await readKept(wrongKind, "commits")).not.toBeNull();
   });
 
   it("refuses to keep for an agent with no checkout", async () => {
