@@ -1,6 +1,6 @@
 {
   "name": "paseo-plugin-genui",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Paseo plugin: agents answer with charts, diagrams, maps, plans and forms rendered inline in the chat.",
   "keywords": [
     "paseo",
