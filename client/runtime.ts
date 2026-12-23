@@ -1,12 +1,13 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { createContext, useCallback, useContext, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { Action, Value } from "../shared/core/types";
+import { DEFAULT_MONO_FONT, resolveTypography, type HostTypography } from "../shared/logic/font";
 import type { Tone } from "../shared/logic/values";
 import type { QueuedReply } from "./reply-queue";
-import { readStorage, writeStorage } from "./web";
+import { readStorage, subscribeHostSettingsWeb, writeStorage } from "./web";
 
 export type ImageUrl =
-  | { readonly ok: true; readonly url: string }
+  | { readonly ok: true; readonly url: string; readonly width?: number; readonly height?: number }
   | { readonly ok: false; readonly error: string; readonly off?: boolean };
 
 export type TextFile =
@@ -37,6 +38,8 @@ export interface UiRuntime {
   /** Bumped by a host (the Project status panel) to make project cards read fresh. */
   refreshSignal?: number;
   theme: PluginTheme;
+  monoFont: string;
+  typography: HostTypography;
   compact: boolean;
   platform: "ios" | "android" | "web";
 }
@@ -49,6 +52,53 @@ export function useUiRuntime(): UiRuntime {
   return runtime;
 }
 
+/** The free-text note shown under a button group, shared with its Buttons. */
+export interface ButtonNote {
+  readonly groupId: string;
+  readonly draft: string;
+  setDraft(text: string): void;
+  clearDraft(): void;
+}
+
+export const ButtonNoteContext = createContext<ButtonNote | null>(null);
+
+export function useOptionalMonoFont(override?: string): string {
+  const runtime = useContext(UiRuntimeContext);
+  return override ?? runtime?.monoFont ?? DEFAULT_MONO_FONT;
+}
+
+function sameTypography(a: HostTypography, b: HostTypography): boolean {
+  return (
+    a.uiFont === b.uiFont &&
+    a.monoFont === b.monoFont &&
+    a.contentFontSize === b.contentFontSize &&
+    a.codeFontSize === b.codeFontSize
+  );
+}
+
+export function useTypography(theme: PluginTheme, platform: "ios" | "android" | "web"): HostTypography {
+  const compute = useCallback(
+    () => resolveTypography({ theme, platform, readSetting: readStorage }),
+    [theme, platform],
+  );
+  const [typography, setTypography] = useState<HostTypography>(compute);
+
+  useEffect(() => {
+    const sync = () => {
+      const next = compute();
+      setTypography((prev) => (sameTypography(prev, next) ? prev : next));
+    };
+    sync();
+    if (platform !== "web") return;
+    return subscribeHostSettingsWeb(sync);
+  }, [compute, platform]);
+
+  return typography;
+}
+
+export function useMonoFont(theme: PluginTheme, platform: "ios" | "android" | "web"): string {
+  return useTypography(theme, platform).monoFont;
+}
 export const CardDepthContext = createContext(0);
 export const InTableContext = createContext(false);
 
@@ -89,8 +139,8 @@ export function usePersistedState<T>(
 ): [T, (next: T | ((previous: T) => T)) => void] {
   const { blockKey } = useUiRuntime();
   const key = blockKey === null ? `genui:mem:${id}` : `${blockKey}:local:${id}`;
-  const [value, setValue] = useState<T>(() => {
-    const raw = readStorage(key);
+  const read = (from: string): T => {
+    const raw = readStorage(from);
     if (raw === null) return initial;
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -98,18 +148,27 @@ export function usePersistedState<T>(
     } catch {
       return initial;
     }
-  });
+  };
+  // The value belongs to the key it was read under: when the key changes, the
+  // value is read again rather than carried over and written under the new key.
+  const [state, setState] = useState<{ key: string; value: T }>(() => ({ key, value: read(key) }));
+  let current = state;
+  if (state.key !== key) {
+    current = { key, value: read(key) };
+    setState(current);
+  }
 
   const update = useCallback(
     (next: T | ((previous: T) => T)) => {
-      setValue((previous) => {
-        const resolved = typeof next === "function" ? (next as (prev: T) => T)(previous) : next;
+      setState((previous) => {
+        const base = previous.key === key ? previous.value : read(key);
+        const resolved = typeof next === "function" ? (next as (prev: T) => T)(base) : next;
         writeStorage(key, JSON.stringify(resolved));
-        return resolved;
+        return { key, value: resolved };
       });
     },
     [key],
   );
 
-  return [value, update];
+  return [current.value, update];
 }

@@ -1,4 +1,5 @@
 import type { Direction, Flowchart, FlowEdge, FlowNode } from "./flowchart";
+import type { ArrowHead, MessageStyle, SequenceDiagram } from "./sequence";
 
 /**
  * Layered layout for a flowchart, computed here rather than in the renderer so
@@ -52,6 +53,11 @@ const LANE_GAP = 26;
 
 function isWideCodePoint(cp: number): boolean {
   return (
+    // Em dash, horizontal bar and ellipsis: Chinese text writes them doubled
+    // ("——", "……") and CJK fonts draw them a full em wide.
+    cp === 0x2014 ||
+    cp === 0x2015 ||
+    cp === 0x2026 ||
     (cp >= 0x1100 && cp <= 0x11ff) ||
     (cp >= 0x3130 && cp <= 0x318f) ||
     (cp >= 0xac00 && cp <= 0xd7af) ||
@@ -74,11 +80,29 @@ export function textWidth(text: string, fontSize: number): number {
   return (wide + narrow * 0.6) * fontSize;
 }
 
+/** Horizontal padding the renderer puts around an edge label's text. */
+export const EDGE_LABEL_PADDING = 4;
+/**
+ * Room beyond the estimate. The label renders on one line, so a box that is a
+ * pixel short ends the label in an ellipsis instead of wrapping it.
+ */
+const EDGE_LABEL_SLACK = 6;
+
 export function measureEdgeLabel(label: string): { width: number; height: number } {
   return {
-    width: Math.ceil(textWidth(label, EDGE_LABEL_FONT)) + 8,
+    width: Math.ceil(textWidth(label, EDGE_LABEL_FONT)) + EDGE_LABEL_PADDING * 2 + EDGE_LABEL_SLACK,
     height: 16,
   };
+}
+
+/**
+ * How many lines the renderer lets a node's label take: every line the label
+ * was written with (`<br>` or a newline), plus one in case the font runs wider
+ * than the estimate and a line wraps. Fixing this at two cut off the third line
+ * of a three-line node.
+ */
+export function nodeLineLimit(label: string): number {
+  return label.split("\n").length + 1;
 }
 
 export function measureNode(node: FlowNode): { width: number; height: number } {
@@ -192,6 +216,7 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
   // "Depth" runs along the flow, "breadth" across it; transposing at the end is
   // what makes LR fall out of the same maths as TD.
   const depthOffsets: number[] = [];
+  const depthEnds: number[] = [];
   let depthCursor = 0;
   const rowBreadth = rows.map((row) => {
     const total = row.reduce((sum, id) => {
@@ -224,6 +249,7 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
       }),
       0,
     );
+    depthEnds.push(depthCursor + deepest);
     depthCursor += deepest + gaps[rowIndex];
   }
   const totalDepth = Math.max(0, depthCursor - (gaps[rows.length - 1] ?? LAYER_GAP));
@@ -262,19 +288,35 @@ export function layoutFlowchart(chart: Flowchart): FlowLayout {
   // An edge that skips a layer cannot be routed between its endpoints: the
   // straight path crosses whatever sits in the layers between them. Those edges
   // get a lane outside the node band instead, one per edge so they do not stack.
-  const spans = (edge: FlowEdge): boolean => {
+  const lanes = new Map<FlowEdge, Lane>();
+  // Turn in the gap beyond the entire layer, including any larger siblings.
+  const turn = (layer: number, towardNext: boolean) => {
+    const depth = towardNext ? depthEnds[layer] + LANE_GAP / 2 : depthOffsets[layer] - LANE_GAP / 2;
+    return flip ? totalDepth - depth : depth;
+  };
+  // Leave half a gap on both sides of the band. Wide labels need a wider lane.
+  let laneCursor = widestRow + LANE_GAP / 2;
+  for (const edge of edges) {
     const from = finals.get(edge.from);
     const to = finals.get(edge.to);
-    return !!from && !!to && Math.abs(to.layer - from.layer) > 1;
-  };
-  const longEdges = edges.filter(spans);
-  const laneBand = longEdges.length * LANE_GAP + (longEdges.length > 0 ? LANE_GAP : 0);
+    if (!from || !to || Math.abs(to.layer - from.layer) <= 1) continue;
 
-  const contentBreadth = across ? widestRow : totalDepth;
-  const lanes = new Map(longEdges.map((edge, index) => [edge, contentBreadth + LANE_GAP * (index + 1)]));
+    const label = edge.label ? measureEdgeLabel(edge.label) : null;
+    const breadth = label ? (across ? label.height : label.width) : 0;
+    const laneSize = Math.max(LANE_GAP, breadth);
+    const towardNext = to.layer > from.layer;
+    lanes.set(edge, {
+      position: laneCursor + laneSize / 2,
+      exit: turn(from.layer, towardNext),
+      entry: turn(to.layer, !towardNext),
+    });
+    laneCursor += laneSize;
+  }
+  const laneBand = lanes.size ? laneCursor - widestRow + LANE_GAP / 2 : 0;
 
-  const routed = edges.map((edge) =>
-    route(edge, finals.get(edge.from), finals.get(edge.to), across, lanes.get(edge)),
+  const routed = separateLabels(
+    edges.map((edge) => route(edge, finals.get(edge.from), finals.get(edge.to), across, lanes.get(edge))),
+    across,
   );
 
   const width = across ? totalDepth : widestRow + laneBand;
@@ -323,13 +365,57 @@ const placeLabel = (edge: FlowEdge, x: number, y: number): LaidOutEdge["labelAt"
   return { x, y, width, height };
 };
 
+const LABEL_GAP = 4;
+
+/**
+ * Every label starts at its edge's midpoint, so opposite edges (A->B, B->A) and
+ * siblings crossing one gap land on top of each other. Slide each label along the
+ * gap (x when flowing down, y when flowing across) until it clears the earlier ones.
+ */
+export function separateLabels(edges: LaidOutEdge[], across: boolean): LaidOutEdge[] {
+  const placed: NonNullable<LaidOutEdge["labelAt"]>[] = [];
+  return edges.map((edge) => {
+    if (!edge.labelAt) return edge;
+    const base = edge.labelAt;
+    const home = across ? base.y : base.x;
+    const at = (pos: number) => (across ? { ...base, y: pos } : { ...base, x: pos });
+    const hits = (l: typeof base) =>
+      placed.some(
+        (o) =>
+          Math.abs(o.x - l.x) < (o.width + l.width) / 2 + LABEL_GAP &&
+          Math.abs(o.y - l.y) < (o.height + l.height) / 2 + LABEL_GAP,
+      );
+    let label = base;
+    if (hits(base)) {
+      // The nearest free spot is always flush against an earlier label.
+      const size = across ? base.height : base.width;
+      const candidates = placed
+        .flatMap((o) => {
+          const step = ((across ? o.height : o.width) + size) / 2 + LABEL_GAP;
+          const pos = across ? o.y : o.x;
+          return [pos - step, pos + step];
+        })
+        .sort((p, q) => Math.abs(p - home) - Math.abs(q - home));
+      label = at(candidates.find((pos) => !hits(at(pos))) ?? home);
+    }
+    placed.push(label);
+    return label === base ? edge : { ...edge, labelAt: label };
+  });
+}
+
+interface Lane {
+  position: number;
+  exit: number;
+  entry: number;
+}
+
 /** Three orthogonal segments between neighbours; five through a lane when not. */
 function route(
   edge: FlowEdge,
   from: LaidOutNode | undefined,
   to: LaidOutNode | undefined,
   across: boolean,
-  lane?: number,
+  lane?: Lane,
 ): LaidOutEdge {
   if (!from || !to) return { ...edge, segments: [], arrowAt: null, labelAt: null };
   if (lane !== undefined) return routeThroughLane(edge, from, to, across, lane);
@@ -383,47 +469,49 @@ function routeThroughLane(
   from: LaidOutNode,
   to: LaidOutNode,
   across: boolean,
-  lane: number,
+  { position: lane, exit, entry }: Lane,
 ): LaidOutEdge {
   if (across) {
-    const startX = from.x + from.width;
-    const endX = to.x;
+    const forward = to.x >= from.x;
+    const startX = forward ? from.x + from.width : from.x;
+    const endX = forward ? to.x : to.x + to.width;
     const startY = from.y + from.height / 2;
     const endY = to.y + to.height / 2;
-    const outX = startX + LANE_GAP / 2;
-    const inX = endX - LANE_GAP / 2;
+    const outX = exit;
+    const inX = entry;
 
     return {
       ...edge,
       segments: [
-        span(startX, startY, outX - startX, LINE),
+        span(Math.min(startX, outX), startY, Math.abs(outX - startX), LINE),
         span(outX - LINE / 2, Math.min(startY, lane), LINE, Math.abs(lane - startY)),
         span(Math.min(outX, inX), lane, Math.abs(inX - outX), LINE),
         span(inX - LINE / 2, Math.min(endY, lane), LINE, Math.abs(lane - endY)),
-        span(inX, endY, endX - inX, LINE),
+        span(Math.min(inX, endX), endY, Math.abs(endX - inX), LINE),
       ],
-      arrowAt: edge.arrow ? { x: endX, y: endY, direction: "right" } : null,
+      arrowAt: edge.arrow ? { x: endX, y: endY, direction: forward ? "right" : "left" } : null,
       labelAt: placeLabel(edge, (outX + inX) / 2, lane),
     };
   }
 
-  const startY = from.y + from.height;
-  const endY = to.y;
+  const forward = to.y >= from.y;
+  const startY = forward ? from.y + from.height : from.y;
+  const endY = forward ? to.y : to.y + to.height;
   const startX = from.x + from.width / 2;
   const endX = to.x + to.width / 2;
-  const outY = startY + LANE_GAP / 2;
-  const inY = endY - LANE_GAP / 2;
+  const outY = exit;
+  const inY = entry;
 
   return {
     ...edge,
     segments: [
-      span(startX - LINE / 2, startY, LINE, outY - startY),
+      span(startX - LINE / 2, Math.min(startY, outY), LINE, Math.abs(outY - startY)),
       span(Math.min(startX, lane), outY, Math.abs(lane - startX), LINE),
       span(lane - LINE / 2, Math.min(outY, inY), LINE, Math.abs(inY - outY)),
       span(Math.min(lane, endX), inY, Math.abs(endX - lane), LINE),
-      span(endX - LINE / 2, inY, LINE, endY - inY),
+      span(endX - LINE / 2, Math.min(inY, endY), LINE, Math.abs(endY - inY)),
     ],
-    arrowAt: edge.arrow ? { x: endX, y: endY, direction: "down" } : null,
+    arrowAt: edge.arrow ? { x: endX, y: endY, direction: forward ? "down" : "up" } : null,
     labelAt: placeLabel(edge, lane, (outY + inY) / 2),
   };
 }
@@ -447,19 +535,29 @@ export interface SequenceColumn {
   width: number;
 }
 
-export interface SequenceRow {
-  y: number;
-  height: number;
-}
-
 export interface SequenceLayout {
-  columns: SequenceColumn[];
   rows: SequenceRow[];
-  headerHeight: number;
+  columns: SequenceColumn[];
+  gap: number;
   width: number;
   height: number;
 }
 
+type SequenceRow = { text: string; left: number; width: number } & (
+  | { kind: "note" }
+  | {
+      kind: "message";
+      self: boolean;
+      lineLeft: number;
+      lineWidth: number;
+      style: MessageStyle;
+      arrow: ArrowHead;
+      pointsRight: boolean;
+      markerLeft: number;
+    }
+);
+
+export const SEQUENCE_MARKER_SIZE = 10;
 const SEQ_ROW = 44;
 const SEQ_HEADER = 40;
 const SEQ_GAP = 40;
@@ -469,10 +567,7 @@ const SEQ_MIN_COLUMN = 96;
  * Columns are sized to their own label, not to a shared width: one participant
  * called "Payment gateway" should not push every other column that wide.
  */
-export function layoutSequence(
-  participants: { id: string; label: string; actor: boolean }[],
-  eventCount: number,
-): SequenceLayout {
+export function layoutSequence({ participants, events }: SequenceDiagram): SequenceLayout {
   const columns: SequenceColumn[] = [];
   let cursor = 0;
 
@@ -482,17 +577,46 @@ export function layoutSequence(
     cursor += width + SEQ_GAP;
   }
 
-  const rows = Array.from({ length: eventCount }, (_, index) => ({
-    y: SEQ_HEADER + index * SEQ_ROW,
-    height: SEQ_ROW,
-  }));
+  const width = Math.max(0, cursor - SEQ_GAP);
+  const centers = new Map(columns.map((col) => [col.id, col.centerX]));
+  const labelWidth = Math.min(width, 160);
+  const labelLeft = (center: number) => Math.max(0, Math.min(width - labelWidth, center - labelWidth / 2));
+  const rows = events.map((event): SequenceRow => {
+    if (event.kind === "note") {
+      const center = centers.get(event.over[0]) ?? width / 2;
+      return { kind: "note", text: event.text, left: labelLeft(center), width: labelWidth };
+    }
+    const from = centers.get(event.from)!;
+    const to = centers.get(event.to)!;
+    const self = event.from === event.to;
+    const left = self ? labelLeft(from) : Math.min(from, to);
+    const span = Math.abs(to - from);
+    const pointsRight = to > from;
+    let markerLeft = pointsRight ? span - SEQUENCE_MARKER_SIZE : 0;
+    if (event.arrow === "cross") {
+      markerLeft = (pointsRight ? span : 0) - SEQUENCE_MARKER_SIZE / 2;
+    }
+    return {
+      kind: "message",
+      text: event.text,
+      left,
+      width: self ? labelWidth : span,
+      self,
+      lineLeft: self ? from - left : 0,
+      lineWidth: self ? 24 : span,
+      style: event.style,
+      arrow: event.arrow,
+      pointsRight,
+      markerLeft,
+    };
+  });
 
   return {
     columns,
     rows,
-    headerHeight: SEQ_HEADER,
-    width: Math.max(0, cursor - SEQ_GAP),
-    height: SEQ_HEADER + eventCount * SEQ_ROW + 12,
+    gap: SEQ_GAP,
+    width,
+    height: SEQ_HEADER + events.length * SEQ_ROW + 12,
   };
 }
 

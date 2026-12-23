@@ -27,6 +27,31 @@ describe("columnWeights", () => {
     const w = columnWeights(["a very long header title", "B"], [["xx", "yy"]]);
     expect(w[0]).toBe("header".length);
   });
+
+  it("measures visible inline Markdown text instead of raw link URLs and syntax", () => {
+    const w = columnWeights(
+      ["Link", "Notes"],
+      [["[PR #50](https://github.com/anh-chu/paseo-plugin-genui/pull/50)", "A longer plain description"]],
+    );
+    expect(w[0]).toBe("PR #50".length);
+    expect(w[1]!).toBeGreaterThan(w[0]!);
+  });
+
+  it("measures only top-level visible array parts and ignores nested arrays", () => {
+    const w = columnWeights(["A", "B"], [[[["abcdefghijklmnopqrstuvwx"]], "abcdefgh"]]);
+    expect(w[0]).toBe(4);
+    expect(w[1]).toBe(8);
+
+    const badge = { kind: "node", type: "Badge", key: "b1", props: { text: "ok" } };
+    const topLevel = columnWeights(["A", "B"], [[[badge, "hi"], "abcd"]]);
+    expect(topLevel[0]).toBe(11);
+  });
+
+  it("parses complete cells before splitting lines so multiline code spans keep literal length", () => {
+    const codeLine = "[PR #50](https://example.com/a-very-long-path)";
+    const w = columnWeights(["Code", "Notes"], [[`\`\n${codeLine}\n\``, "x".repeat(20)]]);
+    expect(w[0]).toBe(codeLine.length);
+  });
 });
 
 describe("columnWidths", () => {

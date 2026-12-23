@@ -2,7 +2,8 @@ import { Icon as PaseoIcon, Modal, copyText, useToast } from "@getpaseo/plugin/c
 import { ImageLightbox } from "./image-lightbox";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import React, { useContext, useEffect, useState } from "react";
-import { Image as RNImage, Platform, Pressable, StyleSheet, Text as RNText, View } from "react-native";
+import { Image as RNImage, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Text as RNText } from "../typography";
 import { keyValuePairs } from "../../shared/logic/content-model";
 import { parseListRows } from "../../shared/logic/explain-logic";
 import { resolveIconName } from "../../shared/logic/icons";
@@ -60,7 +61,7 @@ export function Callout({ props }: { props: Props }) {
 const CALLOUT_ICONS = { good: "CircleCheck", warn: "AlertTriangle", bad: "CircleX", info: "Info" } as const;
 
 export function Draft({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, monoFont, compact } = useUiRuntime();
   const toast = useToast();
   const [source, setSource] = useState(false);
   const body = text(props.markdown);
@@ -107,7 +108,7 @@ export function Draft({ props }: { props: Props }) {
       </View>
       <View style={{ padding: 10 }}>
         {source ? (
-          <RNText selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>
+          <RNText selectable style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12, lineHeight: 18 }}>
             {body}
           </RNText>
         ) : (
@@ -219,7 +220,7 @@ export function KeyValue({ props }: { props: Props }) {
             borderTopColor: theme.colors.border,
           }}
         >
-          <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, flexShrink: 0 }}>
+          <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, flexShrink: 1, maxWidth: "45%" }}>
             {k}
           </RNText>
           {isNode(v) ? (
@@ -227,9 +228,9 @@ export function KeyValue({ props }: { props: Props }) {
           ) : (
             <RNText
               selectable
-              style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1, textAlign: "right" }}
+              style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1, minWidth: 0, textAlign: "right" }}
             >
-              {text(v)}
+              <InlineMarkdown text={text(v)} theme={theme} />
             </RNText>
           )}
         </View>
@@ -325,7 +326,17 @@ export function LoadedImageView({
       {alt ? (
         <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{alt}</RNText>
       ) : null}
-      {zoomed ? <ImageLightbox uri={state.url} title={alt ?? src} onClose={() => setZoomed(false)} /> : null}
+      {zoomed ? (
+        <ImageLightbox
+          // Every bit of viewer state (size, zoom, pan, drag) belongs to one image: a new URL starts fresh.
+          key={state.url}
+          uri={state.url}
+          width={state.width}
+          height={state.height}
+          title={alt ?? src}
+          onClose={() => setZoomed(false)}
+        />
+      ) : null}
     </View>
   );
 }
@@ -337,7 +348,7 @@ export function Image({ props }: { props: Props }) {
 }
 
 export function File({ props }: { props: Props }) {
-  const { theme, openFile } = useUiRuntime();
+  const { theme, monoFont, openFile } = useUiRuntime();
   const filePath = text(props.path);
   const line = finiteNumber(props.line);
   const label = line !== null ? `${filePath}:${Math.round(line)}` : filePath;
@@ -366,7 +377,7 @@ export function File({ props }: { props: Props }) {
       }}
     >
       <PaseoIcon name="FileText" size={13} color={theme.colors.accent} />
-      <RNText selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+      <RNText selectable style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
         {label}
       </RNText>
     </Pressable>

@@ -1,18 +1,26 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, ScrollView as SheetScrollView } from "@getpaseo/plugin/client/react-native";
-import React, { useMemo, useState } from "react";
-import { LayoutChangeEvent, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/react-native";
+import { ScrollView } from "../host-scroll";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { LayoutChangeEvent, Modal, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { parseFlowchart, type Flowchart, type NodeShape } from "../../shared/diagram/flowchart";
 import {
   EDGE_LABEL_FONT,
+  EDGE_LABEL_PADDING,
+  SEQUENCE_MARKER_SIZE,
   layoutFlowchart,
   layoutSequence,
+  nodeLineLimit,
   type FlowLayout,
+  type SequenceLayout,
   type LaidOutEdge,
   type LaidOutNode,
 } from "../../shared/diagram/layout";
-import { parseSequence, type SeqEvent, type SequenceDiagram } from "../../shared/diagram/sequence";
-import { fitRowZoom, zoomIn, zoomOut, type Size } from "../../shared/diagram/zoom";
+import { parseSequence, type ArrowHead } from "../../shared/diagram/sequence";
+import { clampZoom, drawingHeight, fitRowZoom, popOutScale, zoomIn, zoomOut } from "../../shared/diagram/zoom";
+import { wheelFactor } from "../../shared/logic/lightbox";
+import { arrowheadStyle } from "../../shared/diagram/arrowhead";
 import { detailFor, parseDetails, type DiagramDetail } from "../../shared/logic/explain-logic";
 import { isNode, text, type Props } from "../../shared/logic/values";
 import { MarkdownText } from "../markdown";
@@ -24,7 +32,7 @@ const MIN_MEASURABLE = 120;
 
 type ParsedDiagram =
   | { kind: "flow"; layout: FlowLayout; skipped: Flowchart["skipped"] }
-  | { kind: "sequence"; diagram: SequenceDiagram; size: Size }
+  | { kind: "sequence"; layout: SequenceLayout }
   | { kind: "unsupported" };
 
 type DrawableDiagram = Exclude<ParsedDiagram, { kind: "unsupported" }>;
@@ -36,20 +44,13 @@ function parseDiagram(source: string): ParsedDiagram {
   }
   const sequence = parseSequence(source);
   if (sequence && sequence.participants.length > 0) {
-    const box = layoutSequence(sequence.participants, sequence.events.length);
-    return { kind: "sequence", diagram: sequence, size: { width: box.width, height: box.height } };
+    return { kind: "sequence", layout: layoutSequence(sequence) };
   }
   return { kind: "unsupported" };
 }
 
-function naturalSize(parsed: DrawableDiagram): Size {
-  return parsed.kind === "flow"
-    ? { width: parsed.layout.width, height: parsed.layout.height }
-    : parsed.size;
-}
-
 export function Diagram({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, monoFont, compact } = useUiRuntime();
   const source = text(props.mermaid);
   const details = useMemo(() => parseDetails(props.details) ?? [], [props.details]);
   const parsed = useMemo(() => parseDiagram(source), [source]);
@@ -57,6 +58,7 @@ export function Diagram({ props }: { props: Props }) {
   const [showCode, setShowCode] = useState(false);
   const [popped, setPopped] = useState(false);
   const [available, setAvailable] = useState(0);
+  const [sequenceHeight, setSequenceHeight] = useState<number>();
   const [zoom, setZoom] = useState(1);
 
   if (parsed.kind === "unsupported") {
@@ -70,20 +72,21 @@ export function Diagram({ props }: { props: Props }) {
           padding: 10,
         }}
       >
-        <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+        <Text selectable style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
           {source}
         </Text>
       </View>
     );
   }
 
-  const natural = naturalSize(parsed);
+  const natural = parsed.layout;
   const baseScale = available > MIN_MEASURABLE ? Math.min(1.15, Math.max(0.55, available / natural.width)) : 1;
   const fitZoom = fitRowZoom(baseScale, natural.width, available);
   const scale = baseScale * zoom;
+  const height = drawingHeight(natural.height, parsed.kind === "sequence" ? sequenceHeight : undefined);
   const box = {
-    width: Math.max(1, Math.floor(natural.width * scale)),
-    height: Math.max(1, Math.floor(natural.height * scale)),
+    width: Math.ceil(natural.width * scale),
+    height: Math.ceil(height * scale),
   };
 
   const onLayout = (e: LayoutChangeEvent) => {
@@ -172,17 +175,18 @@ export function Diagram({ props }: { props: Props }) {
             padding: 10,
           }}
         >
-          <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+          <Text selectable style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
             {source}
           </Text>
         </View>
       ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator={!compact}>
+        <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator style={{ width: "100%", minWidth: 0 }}>
           <View style={box}>
             <View
+              onLayout={parsed.kind === "sequence" ? (event) => setSequenceHeight(event.nativeEvent.layout.height) : undefined}
               style={{
                 width: natural.width,
-                height: natural.height,
+                flexShrink: 0,
                 transform: [{ scale }],
                 transformOrigin: "top left",
               }}
@@ -202,57 +206,195 @@ export function Diagram({ props }: { props: Props }) {
       )}
 
       {selectedDetail !== null ? (
-        <View
-          style={{
-            borderRadius: 8,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface2,
-            padding: 10,
-            gap: 6,
-          }}
-        >
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-              {selectedDetail.key}
-            </Text>
-            <Pressable onPress={() => setSelectedDetail(null)}>
-              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-          {selectedDetail.parts.map((part, idx) =>
-            typeof part === "string" ? (
-              <MarkdownText key={idx} text={part} theme={theme} compact={compact} />
-            ) : isNode(part) ? (
-              <RenderNode key={idx} node={part} />
-            ) : null,
-          )}
-        </View>
+        <DetailPanel detail={selectedDetail} theme={theme} compact={compact} onClose={() => setSelectedDetail(null)} />
       ) : null}
 
       {popped ? (
-        <Modal
-          title="Diagram"
-          icon={<Icon name="Workflow" size={16} color={theme.colors.foregroundMuted} />}
-          open={popped}
-          onOpenChange={setPopped}
-        >
-          <Modal.Content>
-            <SheetScrollView horizontal>
-              <Drawing
-                parsed={parsed}
-                theme={theme}
-                details={details}
-                selectedKey={selectedDetail?.key ?? null}
-                onSelectDetail={(detail) =>
-                  setSelectedDetail((prev) => (prev?.key === detail.key ? null : detail))
-                }
-              />
-            </SheetScrollView>
-          </Modal.Content>
-        </Modal>
+        <PopOut
+          parsed={parsed}
+          theme={theme}
+          details={details}
+          height={height}
+          selectedDetail={selectedDetail}
+          onSelectDetail={(detail) => setSelectedDetail((prev) => (prev?.key === detail.key ? null : detail))}
+          onClose={() => setPopped(false)}
+          compact={compact}
+          onMeasureSequence={parsed.kind === "sequence" ? setSequenceHeight : undefined}
+        />
       ) : null}
     </View>
+  );
+}
+
+function DetailPanel({
+  detail,
+  theme,
+  compact,
+  onClose,
+}: {
+  detail: DiagramDetail;
+  theme: PluginTheme;
+  compact: boolean;
+  onClose(): void;
+}) {
+  return (
+    <View
+      style={{
+        borderRadius: 8,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface2,
+        padding: 10,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+        <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>{detail.key}</Text>
+        <Pressable onPress={onClose}>
+          <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+      {detail.parts.map((part, idx) =>
+        typeof part === "string" ? (
+          <MarkdownText key={idx} text={part} theme={theme} compact={compact} />
+        ) : isNode(part) ? (
+          <RenderNode key={idx} node={part} />
+        ) : null,
+      )}
+    </View>
+  );
+}
+
+const POP_PADDING = 16;
+
+type WheelLike = { ctrlKey: boolean; metaKey: boolean; deltaY: number; deltaMode: number; preventDefault(): void };
+type DomTarget = {
+  addEventListener(type: string, listener: (event: never) => void, options?: { passive: boolean }): void;
+  removeEventListener(type: string, listener: (event: never) => void): void;
+};
+
+/**
+ * A window-sized view, like ImageLightbox: React Native's Modal covers the whole
+ * window, where the host's Modal keeps a scrolling dialog at its content size.
+ * The drawing is fitted to the measured stage, so a small one grows and a large
+ * one shrinks to be seen whole; the zoom is a multiplier over that fit.
+ */
+function PopOut({
+  parsed,
+  theme,
+  details,
+  height,
+  selectedDetail,
+  onSelectDetail,
+  onClose,
+  compact,
+  onMeasureSequence,
+}: {
+  parsed: DrawableDiagram;
+  theme: PluginTheme;
+  details: readonly DiagramDetail[];
+  height: number;
+  selectedDetail: DiagramDetail | null;
+  onSelectDetail(detail: DiagramDetail): void;
+  onClose(): void;
+  compact: boolean;
+  onMeasureSequence?(height: number): void;
+}) {
+  const [stage, setStage] = useState({ width: 0, height: 0 });
+  const [zoom, setZoom] = useState(1);
+  const stageRef = useRef<View>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Web only: Escape closes and the wheel (or trackpad pinch) zooms, as in the
+  // image lightbox. Ported from #87 by @alfred0zhu.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const win = (globalThis as { window?: DomTarget }).window;
+    const node = stageRef.current as unknown as DomTarget | null;
+    if (!win || !node) return;
+    const onKey = (e: { key?: string }) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    const onWheel = (w: WheelLike) => {
+      if (!w.ctrlKey && !w.metaKey) return;
+      w.preventDefault();
+      setZoom((z) => clampZoom(z * wheelFactor(w.deltaY, w.ctrlKey, w.deltaMode)));
+    };
+    win.addEventListener("keydown", onKey);
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      win.removeEventListener("keydown", onKey);
+      node.removeEventListener("wheel", onWheel);
+    };
+  }, []);
+  const natural = { width: parsed.layout.width, height };
+  const scale = popOutScale(natural, stage, zoom, POP_PADDING);
+  const button = {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: theme.colors.surface2,
+  };
+  const label = { color: theme.colors.foregroundMuted, fontSize: 12 };
+
+  return (
+    <Modal animationType="fade" visible onRequestClose={onClose} statusBarTranslucent>
+      <View style={{ flex: 1, backgroundColor: theme.colors.surface0, paddingTop: 12, gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6, paddingHorizontal: 12 }}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Zoom out" onPress={() => setZoom(zoomOut)} style={button}>
+            <Text style={label}>−</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="Fit to window" onPress={() => setZoom(1)} style={button}>
+            <Text style={label}>{Math.round(zoom * 100)}%</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="Zoom in" onPress={() => setZoom(zoomIn)} style={button}>
+            <Text style={label}>+</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close" onPress={onClose} style={button}>
+            <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+        <View
+          ref={stageRef}
+          style={{ flex: 1, minHeight: 0 }}
+          onLayout={(e) => setStage({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+        >
+          <ScrollView
+            nestedScrollEnabled
+            contentContainerStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", padding: POP_PADDING }}
+          >
+            <ScrollView horizontal nestedScrollEnabled contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}>
+              <View style={{ width: Math.ceil(natural.width * scale), height: Math.ceil(natural.height * scale) }}>
+                <View
+                  onLayout={onMeasureSequence ? (e) => onMeasureSequence(e.nativeEvent.layout.height) : undefined}
+                  style={{
+                    width: natural.width,
+                    flexShrink: 0,
+                    transform: [{ scale }],
+                    transformOrigin: "top left",
+                  }}
+                >
+                  <Drawing
+                    parsed={parsed}
+                    theme={theme}
+                    details={details}
+                    selectedKey={selectedDetail?.key ?? null}
+                    onSelectDetail={onSelectDetail}
+                  />
+                </View>
+              </View>
+            </ScrollView>
+          </ScrollView>
+        </View>
+        {selectedDetail !== null ? (
+          <View style={{ padding: 12, paddingTop: 0, maxHeight: "40%" }}>
+            <ScrollView nestedScrollEnabled>
+              <DetailPanel detail={selectedDetail} theme={theme} compact={compact} onClose={() => onSelectDetail(selectedDetail)} />
+            </ScrollView>
+          </View>
+        ) : null}
+      </View>
+    </Modal>
   );
 }
 
@@ -273,7 +415,10 @@ function Drawing({
     return (
       <View style={{ width: parsed.layout.width, height: parsed.layout.height, paddingBottom: 4 }}>
         {parsed.layout.edges.map((edge, index) => (
-          <EdgeView key={index} edge={edge} theme={theme} />
+          <EdgeView key={`line-${index}`} edge={edge} theme={theme} part="line" />
+        ))}
+        {parsed.layout.edges.map((edge, index) => (
+          <EdgeView key={`marker-${index}`} edge={edge} theme={theme} part="marker" />
         ))}
         {parsed.layout.nodes.map((node) => {
           const detail = detailFor(details, node.id, node.label);
@@ -290,10 +435,13 @@ function Drawing({
             />
           );
         })}
+        {parsed.layout.edges.map((edge, index) => (
+          <EdgeView key={`label-${index}`} edge={edge} theme={theme} part="label" />
+        ))}
       </View>
     );
   }
-  return <SequenceView diagram={parsed.diagram} size={parsed.size} theme={theme} />;
+  return <SequenceView layout={parsed.layout} theme={theme} />;
 }
 
 function radiusFor(shape: NodeShape, node: LaidOutNode): number {
@@ -303,6 +451,12 @@ function radiusFor(shape: NodeShape, node: LaidOutNode): number {
   return 6;
 }
 
+/*
+ * Text on the canvas opts out of the system font size: boxes and gaps are laid
+ * out in fixed pixels from a 12px estimate, so scaled-up text wraps past its
+ * box and gets cut off. The row has its own zoom for reading it larger, and the
+ * pop-out scales the whole drawing by the system font size.
+ */
 function NodeView({
   node,
   theme,
@@ -340,7 +494,8 @@ function NodeView({
       }}
     >
       <Text
-        numberOfLines={2}
+        allowFontScaling={false}
+        numberOfLines={nodeLineLimit(node.label)}
         style={{
           color: theme.colors.foreground,
           fontSize: 12,
@@ -362,11 +517,12 @@ function NodeView({
   );
 }
 
-function EdgeView({ edge, theme }: { edge: LaidOutEdge; theme: PluginTheme }) {
+// Drawn in three passes (lines, markers, labels) so no edge covers another edge's label.
+function EdgeView({ edge, theme, part }: { edge: LaidOutEdge; theme: PluginTheme; part: "line" | "marker" | "label" }) {
   const color = theme.colors.foregroundMuted;
   return (
     <>
-      {edge.segments.map((seg, i) => (
+      {part === "line" && edge.segments.map((seg, i) => (
         <View
           key={i}
           style={{
@@ -379,20 +535,15 @@ function EdgeView({ edge, theme }: { edge: LaidOutEdge; theme: PluginTheme }) {
           }}
         />
       ))}
-      {edge.arrowAt ? (
+      {part === "marker" && edge.arrowAt ? (
         <View
           style={{
             position: "absolute",
-            left: edge.arrowAt.x - ARROW,
-            top: edge.arrowAt.y - ARROW,
-            width: ARROW * 2,
-            height: ARROW * 2,
-            borderRadius: ARROW,
-            backgroundColor: color,
+            ...arrowheadStyle(edge.arrowAt, color, ARROW),
           }}
         />
       ) : null}
-      {edge.label && edge.labelAt ? (
+      {part === "label" && edge.label && edge.labelAt ? (
         <View
           style={{
             position: "absolute",
@@ -405,12 +556,13 @@ function EdgeView({ edge, theme }: { edge: LaidOutEdge; theme: PluginTheme }) {
           }}
         >
           <Text
+            allowFontScaling={false}
             numberOfLines={1}
             style={{
               color: theme.colors.foregroundMuted,
               backgroundColor: theme.colors.surface1,
               fontSize: EDGE_LABEL_FONT,
-              paddingHorizontal: 4,
+              paddingHorizontal: EDGE_LABEL_PADDING,
             }}
           >
             {edge.label}
@@ -421,97 +573,153 @@ function EdgeView({ edge, theme }: { edge: LaidOutEdge; theme: PluginTheme }) {
   );
 }
 
-function SequenceView({
-  diagram,
-  size,
-  theme,
-}: {
-  diagram: SequenceDiagram;
-  size: Size;
-  theme: PluginTheme;
-}) {
-  const box = layoutSequence(diagram.participants, diagram.events.length);
-  const centerById = new Map(box.columns.map((col) => [col.id, col.centerX]));
+function SequenceView({ layout, theme }: { layout: SequenceLayout; theme: PluginTheme }) {
+  const { columns, width, gap, rows } = layout;
+  const { accent, border, surface2, foreground, foregroundMuted } = theme.colors;
 
   return (
-    <View style={{ width: size.width, height: size.height }}>
-      {box.columns.map((col) => (
-        <React.Fragment key={col.id}>
+    <View style={{ width, paddingBottom: 12 }}>
+      <View style={{ flexDirection: "row", gap, paddingVertical: 4 }}>
+        {columns.map((col) => (
           <View
+            key={col.id}
             style={{
-              position: "absolute",
-              left: col.centerX - 1,
-              top: box.headerHeight,
-              width: 1.5,
-              height: size.height - box.headerHeight,
-              backgroundColor: theme.colors.border,
-            }}
-          />
-          <View
-            style={{
-              position: "absolute",
-              left: col.centerX - col.width / 2,
-              top: 4,
               width: col.width,
-              height: box.headerHeight - 8,
+              minHeight: 32,
               borderRadius: 6,
               borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface2,
-              alignItems: "center",
+              borderColor: border,
+              backgroundColor: surface2,
               justifyContent: "center",
-              paddingHorizontal: 6,
+              padding: 6,
             }}
           >
-            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+            <Text
+              allowFontScaling={false}
+              style={{ color: foreground, fontSize: 12, fontWeight: "600", textAlign: "center" }}
+            >
               {col.label}
             </Text>
           </View>
-        </React.Fragment>
-      ))}
-      {diagram.events.map((ev: SeqEvent, idx: number) => {
-        const row = box.rows[idx];
-        const y = (row?.y ?? box.headerHeight) + 20;
-        if (ev.kind === "note") {
-          const firstId = ev.over[0] ?? "";
-          const cx = centerById.get(firstId) ?? 60;
-          return (
-            <View
-              key={idx}
-              style={{
-                position: "absolute",
-                left: Math.max(0, cx - 60),
-                top: y - 12,
-                width: 120,
-                padding: 4,
-                borderRadius: 4,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, textAlign: "center" }}>
-                {ev.text}
-              </Text>
-            </View>
-          );
-        }
-        const x1 = centerById.get(ev.from) ?? 0;
-        const x2 = centerById.get(ev.to) ?? 0;
-        const left = Math.min(x1, x2);
-        const width = Math.max(20, Math.abs(x2 - x1));
-        return (
-          <View key={idx} style={{ position: "absolute", left, top: y - 14, width }}>
-            <Text
-              numberOfLines={1}
-              style={{ color: theme.colors.foreground, fontSize: 11, textAlign: "center", marginBottom: 2 }}
-            >
-              {ev.text}
-            </Text>
-            <View style={{ height: 1.5, backgroundColor: theme.colors.accent }} />
+        ))}
+      </View>
+      <View>
+        {columns.map((col) => (
+          <View
+            key={col.id}
+            style={{
+              position: "absolute",
+              left: col.centerX - 0.75,
+              top: 0,
+              bottom: 0,
+              width: 1.5,
+              backgroundColor: border,
+            }}
+          />
+        ))}
+        {rows.map((row, idx) => (
+          <View
+            key={idx}
+            style={{ marginLeft: row.left, width: row.width, minHeight: 44, paddingVertical: 6, justifyContent: "center" }}
+          >
+            {row.kind === "note" ? (
+              <View style={{ padding: 4, borderRadius: 4, backgroundColor: surface2 }}>
+                <Text
+                  allowFontScaling={false}
+                  style={{ color: foregroundMuted, fontSize: 11, textAlign: "center" }}
+                >
+                  {row.text}
+                </Text>
+              </View>
+            ) : (
+              <>
+                <Text
+                  allowFontScaling={false}
+                  style={{ color: foreground, fontSize: 11, textAlign: "center", marginBottom: 4 }}
+                >
+                  {row.text}
+                </Text>
+                <View style={{ marginLeft: row.lineLeft, width: row.lineWidth }}>
+                  <View
+                    style={{
+                      height: row.self ? 12 : 1.5,
+                      borderColor: accent,
+                      borderStyle: row.style,
+                      borderBottomWidth: 1.5,
+                      borderTopWidth: row.self ? 1.5 : 0,
+                      borderRightWidth: row.self ? 1.5 : 0,
+                    }}
+                  />
+                  {row.arrow !== "none" && (
+                    <View
+                      style={{
+                        position: "absolute",
+                        bottom: -4.25,
+                        left: row.markerLeft,
+                        width: SEQUENCE_MARKER_SIZE,
+                        height: 10,
+                        transform: [{ scaleX: row.pointsRight ? 1 : -1 }],
+                      }}
+                    >
+                      <SequenceMarker arrow={row.arrow} color={accent} />
+                    </View>
+                  )}
+                </View>
+              </>
+            )}
           </View>
-        );
-      })}
+        ))}
+      </View>
     </View>
+  );
+}
+
+function SequenceMarker({ arrow, color }: { arrow: Exclude<ArrowHead, "none">; color: string }) {
+  if (arrow === "filled") {
+    return (
+      <View
+        style={{
+          width: 0,
+          height: 0,
+          borderLeftWidth: SEQUENCE_MARKER_SIZE,
+          borderTopWidth: 5,
+          borderBottomWidth: 5,
+          borderColor: "transparent",
+          borderLeftColor: color,
+        }}
+      />
+    );
+  }
+  if (arrow === "async") {
+    return (
+      <View
+        style={{
+          width: 8,
+          height: 8,
+          marginTop: 1,
+          borderTopWidth: 2,
+          borderRightWidth: 2,
+          borderColor: color,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+    );
+  }
+  return (
+    <>
+      {["45deg", "-45deg"].map((rotate) => (
+        <View
+          key={rotate}
+          style={{
+            position: "absolute",
+            top: 4,
+            width: SEQUENCE_MARKER_SIZE,
+            height: 2,
+            backgroundColor: color,
+            transform: [{ rotate }],
+          }}
+        />
+      ))}
+    </>
   );
 }

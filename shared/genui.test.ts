@@ -10,9 +10,11 @@ import {
   dataKey,
   evaluate,
   initialState,
+  specToMarkdown,
 } from "./core";
 import { COMPONENTS, type ComponentName } from "./core/catalog";
 import { checkSpec, findFences, renderReplyMarkdown } from "./fallback";
+import { sourceLinks } from "./logic/references-model";
 import {
   AGENT_INSTRUCTIONS,
   CODE_WORK_INSTRUCTIONS,
@@ -93,6 +95,77 @@ describe("paseo-plugin-genui core, instructions, and gallery", () => {
     expect(diagnostics).toEqual([]);
     const buttons = (roots[0]!.props.children as { type: string; props: { label: string } }[]).filter((c) => c.type === "Button");
     expect(buttons.map((b) => b.props.label)).toEqual(["Open docs.google.com", "Go", "Copy"]);
+  });
+
+  it("accepts a paseo:// OpenUrl and rejects other schemes", () => {
+    const run = (url: string) => {
+      const compiled = compile(`Button("Go", OpenUrl("${url}"))`);
+      return evaluate(compiled.program!, initialState(compiled.program!)).diagnostics;
+    };
+    expect(run("paseo://h/srv_1/agent/a1")).toEqual([]);
+    expect(run("javascript:alert(1)")).not.toEqual([]);
+    expect(run("file:///etc/passwd")).not.toEqual([]);
+    expect(run("paseo://pair#offer=abc")).not.toEqual([]);
+    expect(run("paseo://h/srv_1/agent/a1?x=1")).not.toEqual([]);
+  });
+
+  it("keeps paseo:// links in List and Sources markdown fallback and distinguishes untitled paseo Sources", () => {
+    expect(
+      specToMarkdown('List([{title: "Agent", action: OpenUrl("paseo://h/srv_1/agent/a1")}])'),
+    ).toBe("- [Agent](paseo://h/srv_1/agent/a1)");
+
+    const sourcesMd = specToMarkdown(
+      'Sources(["paseo://h/srv_1/agent/a1", "paseo://h/srv_1/agent/a2", {url: "paseo://h/srv_1/agent/a3", title: "Reviewer"}, "javascript:alert(1)"])',
+    );
+    expect(sourcesMd).toContain("1. [h/srv_1/agent/a1](paseo://h/srv_1/agent/a1)");
+    expect(sourcesMd).toContain("2. [h/srv_1/agent/a2](paseo://h/srv_1/agent/a2)");
+    expect(sourcesMd).toContain("3. [Reviewer](paseo://h/srv_1/agent/a3) — Paseo");
+    expect(sourcesMd).toContain("4. javascript:alert(1) _(not an http(s) or paseo link)_");
+
+    const parsed = sourceLinks([
+      "paseo://h/srv_1/agent/a1",
+      "paseo://h/srv_1/agent/a2",
+      { url: "paseo://h/srv_1/agent/a3", title: "Reviewer" },
+      "https://docs.example.com/intro",
+    ]);
+    expect(parsed).toEqual([
+      {
+        ok: true,
+        number: 1,
+        href: "paseo://h/srv_1/agent/a1",
+        title: "h/srv_1/agent/a1",
+        domain: "Paseo",
+        path: "srv_1/agent/a1",
+        note: null,
+      },
+      {
+        ok: true,
+        number: 2,
+        href: "paseo://h/srv_1/agent/a2",
+        title: "h/srv_1/agent/a2",
+        domain: "Paseo",
+        path: "srv_1/agent/a2",
+        note: null,
+      },
+      {
+        ok: true,
+        number: 3,
+        href: "paseo://h/srv_1/agent/a3",
+        title: "Reviewer",
+        domain: "Paseo",
+        path: null,
+        note: null,
+      },
+      {
+        ok: true,
+        number: 4,
+        href: "https://docs.example.com/intro",
+        title: "docs.example.com",
+        domain: "docs.example.com",
+        path: "intro",
+        note: null,
+      },
+    ]);
   });
 
   it("supports .replace() and .replaceAll() on text", () => {
@@ -307,5 +380,23 @@ describe("Draft", () => {
   it("is listed in the agent reference with a rule against markdown Code", () => {
     expect(UI_REFERENCE).toContain("Draft(markdown, title?)");
     expect(CODE_WORK_INSTRUCTIONS).toContain("Draft(markdown, title)");
+    expect(CODE_WORK_INSTRUCTIONS).toContain("<proposed_plan>");
+  });
+});
+
+describe("Sources", () => {
+  it("renders http sources in the markdown fallback", async () => {
+    const md = await renderReplyMarkdown(
+      [
+        "```ui",
+        'Sources(["http://git.example.com/group/project/-/merge_requests/2"])',
+        "```",
+      ].join("\n"),
+      (req) => loadGalleryFile(req.path, req),
+    );
+
+    expect(md).toContain("http://git.example.com/group/project/-/merge_requests/2");
+    expect(md).not.toContain("not an https link");
+    expect(md).not.toContain("not an http(s) link");
   });
 });

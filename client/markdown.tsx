@@ -1,44 +1,60 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import React, { useMemo } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { parseInline, parseMarkdown, type Block, type Inline } from "../shared/diagram/markdown";
+import { useOptionalMonoFont } from "./runtime";
+import { Text } from "./typography";
 
 export function MarkdownText({
   text,
   theme,
   compact = false,
   color,
+  monoFont,
 }: {
   text: string;
   theme: PluginTheme;
   compact?: boolean;
   color?: string;
+  monoFont?: string;
 }) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
+  const codeFont = useOptionalMonoFont(monoFont);
   return (
     <View style={{ gap: compact ? 6 : 8 }}>
       {blocks.map((block, index) => (
-        <BlockView key={index} block={block} theme={theme} color={color} />
+        <BlockView key={index} block={block} theme={theme} color={color} monoFont={codeFont} />
       ))}
     </View>
   );
 }
 
 /** One line of inline Markdown (links, emphasis, code), nested inside a caller's styled Text. */
-export function InlineMarkdown({ text, theme }: { text: string; theme: PluginTheme }) {
+export function InlineMarkdown({
+  text,
+  theme,
+  monoFont,
+}: {
+  text: string;
+  theme: PluginTheme;
+  monoFont?: string;
+}) {
   const content = useMemo(() => parseInline(text), [text]);
-  return <Spans content={content} theme={theme} />;
+  const codeFont = useOptionalMonoFont(monoFont);
+  return <Spans content={content} theme={theme} monoFont={codeFont} />;
 }
 
 function BlockView({
   block,
   theme,
   color,
+  monoFont,
 }: {
   block: Block;
   theme: PluginTheme;
   color?: string;
+  monoFont: string;
 }) {
   const body = {
     color: color ?? theme.colors.foreground,
@@ -73,7 +89,7 @@ function BlockView({
           selectable
           style={{
             color: theme.colors.foreground,
-            fontFamily: "monospace",
+            fontFamily: monoFont,
             fontSize: 12,
             lineHeight: 18,
           }}
@@ -94,7 +110,7 @@ function BlockView({
           fontWeight: "700",
         }}
       >
-        <Spans content={block.content} theme={theme} />
+        <Spans content={block.content} theme={theme} monoFont={monoFont} />
       </Text>
     );
   }
@@ -105,7 +121,7 @@ function BlockView({
         style={{ paddingLeft: 12 }}
       >
         <Text selectable style={{ ...body, color: theme.colors.foregroundMuted }}>
-          <Spans content={block.content} theme={theme} />
+          <Spans content={block.content} theme={theme} monoFont={monoFont} />
         </Text>
       </View>
     );
@@ -120,7 +136,7 @@ function BlockView({
               {block.kind === "bullet" ? "•" : `${block.start + index}.`}
             </Text>
             <Text selectable style={{ ...body, flex: 1 }}>
-              <Spans content={item} theme={theme} />
+              <Spans content={item} theme={theme} monoFont={monoFont} />
             </Text>
           </View>
         ))}
@@ -130,12 +146,12 @@ function BlockView({
 
   return (
     <Text selectable style={body}>
-      <Spans content={block.content} theme={theme} />
+      <Spans content={block.content} theme={theme} monoFont={monoFont} />
     </Text>
   );
 }
 
-function Spans({ content, theme }: { content: Inline[]; theme: PluginTheme }) {
+function Spans({ content, theme, monoFont }: { content: Inline[]; theme: PluginTheme; monoFont: string }) {
   return (
     <>
       {content.map((span, index) => {
@@ -158,7 +174,7 @@ function Spans({ content, theme }: { content: Inline[]; theme: PluginTheme }) {
             <Text
               key={index}
               style={{
-                fontFamily: "monospace",
+                fontFamily: monoFont,
                 fontSize: 12,
                 color: theme.colors.accent,
                 backgroundColor: theme.colors.surface2,

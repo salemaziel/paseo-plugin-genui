@@ -1,7 +1,8 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine } from "../../shared/core/acceptance";
 import { readCompare } from "../../shared/core/compare";
 import {
@@ -152,7 +153,7 @@ function useKeepableCard<T extends { ok: true } | { ok: false; message: string }
 }
 
 export function Changes({ props }: { props: Props }) {
-  const { theme, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
+  const { theme, monoFont, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const card = useKeepableCard<ChangesResult>(refreshSignal);
   const rawTarget = optionalText(props.target);
@@ -237,7 +238,7 @@ export function Changes({ props }: { props: Props }) {
           {scopeLabel(state.scope)}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: monoFont }}>
             {totals.files} files ·{" "}
             <Text style={{ color: theme.colors.statusSuccess }}>+{totals.additions}</Text>{" "}
             <Text style={{ color: theme.colors.statusDanger }}>−{totals.deletions}</Text>
@@ -277,10 +278,10 @@ export function Changes({ props }: { props: Props }) {
                 paddingVertical: 7,
               }}
             >
-              <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, flex: 1 }}>
+              <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12, flex: 1 }}>
                 {file.path}
               </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontFamily: "monospace", fontSize: 12 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontFamily: monoFont, fontSize: 12 }}>
                 <Text style={{ color: theme.colors.statusSuccess }}>+{file.additions}</Text>{" "}
                 <Text style={{ color: theme.colors.statusDanger }}>−{file.deletions}</Text>
               </Text>
@@ -322,7 +323,7 @@ export function Changes({ props }: { props: Props }) {
 }
 
 export function Commits({ props }: { props: Props }) {
-  const { theme, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
+  const { theme, monoFont, agentId, blockKey, streaming, refreshSignal } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const limitParsed = parseCommitLimit(props.limit);
   const card = useKeepableCard<CommitsResult>(refreshSignal);
@@ -411,7 +412,7 @@ export function Commits({ props }: { props: Props }) {
             borderTopColor: theme.colors.border,
           }}
         >
-          <Text style={{ color: theme.colors.accent, fontFamily: "monospace", fontSize: 12 }}>
+          <Text style={{ color: theme.colors.accent, fontFamily: monoFont, fontSize: 12 }}>
             {c.shortSha}
           </Text>
           <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>
@@ -584,7 +585,7 @@ export function Threads({ props }: { props: Props }) {
 }
 
 export function Environments() {
-  const { theme, agentId, streaming } = useUiRuntime();
+  const { theme, monoFont, agentId, streaming } = useUiRuntime();
   const projectRpc = useProjectRpc();
   const [state, setState] = useState<EnvironmentsResult | null>(null);
 
@@ -631,7 +632,7 @@ export function Environments() {
             </Text>
           </View>
           {env.path ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontFamily: "monospace", fontSize: 11.5 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontFamily: monoFont, fontSize: 11.5 }}>
               {env.path}
             </Text>
           ) : null}
@@ -815,7 +816,7 @@ export function Transcript({ props }: { props: Props }) {
 }
 
 export function Provenance({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const parsed = useMemo(
     () => readProvenance(props.stages, props.expected),
     [props.stages, props.expected],
@@ -864,7 +865,7 @@ export function Provenance({ props }: { props: Props }) {
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{stage.status}</Text>
             </View>
             {stage.facts.length > 0 ? (
-              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: "monospace" }}>
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: monoFont }}>
                 {stage.facts.map((f) => `${f.key}: ${f.value}`).join(" · ")}
               </Text>
             ) : null}

@@ -46,7 +46,7 @@ const loadedDataSchema = z.discriminatedUnion("ok", [
 ]);
 
 const loadedImageSchema = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true), dataUrl: z.string() }),
+  z.object({ ok: z.literal(true), dataUrl: z.string(), width: z.number().optional(), height: z.number().optional() }),
   z.object({ ok: z.literal(false), error: z.string(), off: z.boolean().optional() }),
 ]);
 
@@ -57,7 +57,7 @@ const webFailureSchema = z.object({
 });
 
 const webImageSchema = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true), dataUrl: z.string() }),
+  z.object({ ok: z.literal(true), dataUrl: z.string(), width: z.number().optional(), height: z.number().optional() }),
   webFailureSchema,
 ]);
 

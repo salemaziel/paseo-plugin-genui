@@ -1,3 +1,4 @@
+import { parseInline } from "../diagram/markdown";
 import { asRecord, isNode, text } from "./values";
 
 /**
@@ -9,10 +10,36 @@ import { asRecord, isNode, text } from "./values";
  */
 export const COL_MIN = 96;
 const COL_RATIO_MAX = 3;
-function cellLength(value: unknown): number {
+function visibleMaxLineLength(value: string): number {
+  let max = 0;
+  let current = 0;
+  for (const span of parseInline(value)) {
+    const lines = span.text.split("\n");
+    current += lines[0]!.length;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (current > max) max = current;
+      current = lines[i]!.length;
+    }
+  }
+  return Math.max(max, current);
+}
+function partLength(value: unknown): number {
   if (isNode(value as never)) return 8;
-  const t = text(value as never);
-  return Math.max(...t.split("\n").map((line) => line.length), 1);
+  return visibleMaxLineLength(text(value as never));
+}
+function cellLength(value: unknown): number {
+  if (Array.isArray(value)) {
+    let total = 0;
+    for (const part of value) {
+      const len = partLength(part);
+      if (len > 0) {
+        if (total > 0) total += 1;
+        total += len;
+      }
+    }
+    return Math.max(total, 1);
+  }
+  return Math.max(partLength(value), 1);
 }
 export function columnWeights(columns: string[], rows: readonly unknown[]): number[] {
   const raw = columns.map((col, i) => {

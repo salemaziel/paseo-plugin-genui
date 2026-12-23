@@ -1,6 +1,7 @@
 // A static markdown rendering of an evaluated UI for clients that cannot run
 // it (mobile app, notifications, CLI): readable on a phone, no HTML.
 import type { LoadedData } from "./data";
+import { isSafePaseoLink } from "../logic/paseo-link";
 import { acceptanceVerdict, cellsLine, checkLabel, isCellGap, isGap, needsPlaces, ownerContradiction, readAcceptance, type Check, type Evidence as AcceptanceEvidence } from "./acceptance";
 import { conditionDifferences, conditionsWarning, readCompare, type CompareImage } from "./compare";
 import { analyse, countsText, describeRegion, formatClock, formatWer, readTracks } from "./transcript";
@@ -758,13 +759,25 @@ function block(node: UiNode): string {
         // A streaming `{title: …` has not reached its url yet.
         if (raw === "" && index === list(props.links).length - 1) return [];
         const marker = `${index + 1}. `;
-        const url = webUrl(raw, ["https:"]);
-        if (url === null) return [`${marker}${raw || "—"} _(not an https link)_`];
-        const domain = url.host.replace(/^www\./i, "");
+        const url = webUrl(raw, ["https:", "http:", "paseo:"]);
+        if (url === null) return [`${marker}${raw || "—"} _(not an http(s) or paseo link)_`];
+        const isPaseo = url.protocol === "paseo:";
+        const host = url.host.replace(/^www\./i, "");
+        let paseoPath = "";
+        if (isPaseo) {
+          try {
+            paseoPath = decodeURIComponent(url.pathname);
+          } catch {
+            paseoPath = url.pathname;
+          }
+          paseoPath = paseoPath.replace(/^\/+|\/+$/g, "");
+        }
+        const domain = isPaseo ? "Paseo" : host;
+        const fallbackTitle = isPaseo && paseoPath !== "" ? `${host}/${paseoPath}` : host;
         const title = inline(source.title).trim();
         const note = inline(source.note).trim();
         const about = [title === "" ? "" : domain, note].filter((part) => part !== "").join(" · ");
-        return [`${marker}${link(title || domain, url)}${about === "" ? "" : ` — ${about}`}`];
+        return [`${marker}${link(title || fallbackTitle, url)}${about === "" ? "" : ` — ${about}`}`];
       });
       return lines.length === 0 ? "" : ["Sources:", ...lines].join("\n");
     }
@@ -834,7 +847,7 @@ function block(node: UiNode): string {
           const actions: readonly (Value | undefined)[] = Array.isArray(row.action) ? row.action : [row.action];
           const url =
             actions.flatMap((action) =>
-              hasKind(action, "action") && action.type === "openUrl" ? [webUrl(action.url, ["http:", "https:"])] : [],
+              hasKind(action, "action") && action.type === "openUrl" ? [webUrl(action.url, ["http:", "https:", "paseo:"])] : [],
             )[0] ?? null;
           const tail = [inline(row.detail).trim(), inline(row.value).trim()].filter((part) => part !== "").join(" · ");
           return [`- ${dot === "" ? "" : `${dot} `}${url === null ? `**${title}**` : link(title, url)}${tail === "" ? "" : ` — ${tail}`}`];
@@ -920,6 +933,7 @@ const ENTITY_KINDS: Record<string, string> = {
 function webUrl(raw: string, protocols: readonly string[]): URL | null {
   try {
     const url = new URL(raw.trim());
+    if (url.protocol === "paseo:") return protocols.includes("paseo:") && isSafePaseoLink(raw) ? url : null;
     return protocols.includes(url.protocol) && url.hostname !== "" ? url : null;
   } catch {
     return null;

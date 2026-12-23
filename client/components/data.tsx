@@ -1,15 +1,20 @@
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/react-native";
+import { ScrollView } from "../host-scroll";
 import { InlineMarkdown } from "../markdown";
 import React, { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../shared/logic/calendarMath";
-import { percentages, pieSlices } from "../../shared/logic/chartMath";
+import { percentages, funnelStages, formatShare } from "../../shared/logic/chartMath";
+import { numberLabel } from "../../shared/logic/plot";
+import { Cartesian, Radar, Pie } from "./plots";
 import { buildTree, defaultExpanded, timelineEntries, visibleRows } from "../../shared/logic/content-model";
 import {
   addMonths,
   dayKey,
   initialMonth,
   localToday,
+  monthAgenda,
   monthKey,
   monthWeeks,
   parseEvents,
@@ -53,8 +58,8 @@ export function Table({ props }: { props: Props }) {
 
   return (
     <InTableContext.Provider value={true}>
-      <View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={overflow || !compact} onLayout={(e) => setBoxWidth(e.nativeEvent.layout.width)} onScroll={(e) => setScrollX(e.nativeEvent.contentOffset.x)} scrollEventThrottle={32}>
+      <View style={{ width: "100%", minWidth: 0 }}>
+      <ScrollView key={overflow ? "table-overflow" : "table-fit"} horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }} showsHorizontalScrollIndicator={overflow || !compact} persistentScrollbar={Platform.OS === "android" && overflow} onLayout={(e) => setBoxWidth(e.nativeEvent.layout.width)} onScroll={(e) => setScrollX(e.nativeEvent.contentOffset.x)} scrollEventThrottle={32}>
         <View
           style={{
             width: tableWidth || undefined,
@@ -118,14 +123,14 @@ export function Table({ props }: { props: Props }) {
                               <RenderNode key={partIdx} node={part} />
                             ) : (
                               <Text key={partIdx} selectable style={{ color: theme.colors.foreground, fontSize: 12.5 }}>
-                                {text(part)}
+                                <InlineMarkdown text={text(part)} theme={theme} />
                               </Text>
                             ),
                           )}
                         </View>
                       ) : (
                         <Text selectable style={{ color: theme.colors.foreground, fontSize: 12.5 }}>
-                          {text(cell)}
+                          <InlineMarkdown text={text(cell)} theme={theme} />
                         </Text>
                       )}
                     </View>
@@ -181,7 +186,7 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
         return {
           name,
           values: entry.values.map((v) => finiteNumber(v)),
-          tone: tone(entry.tone as never),
+          tone: entry.tone == null ? tones[idx % tones.length]! : tone(entry.tone as never),
         };
       }
       return { name, values: [], tone: tones[idx % tones.length]! };
@@ -193,50 +198,47 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
 export function Chart({ props }: { props: Props }) {
   const { theme } = useUiRuntime();
   const chartType = text(props.type) || "bar";
-  const labels = list(props.labels).map((l) => text(l));
+  const labels = useMemo(() => list(props.labels).map((l) => text(l)), [props.labels]);
   const series = useMemo(() => parseChartSeries(props.series), [props.series]);
   const unit = optionalText(props.unit) ?? "";
-  const fmtVal = (v: number) => (unit ? `${formatNumber(v)} ${unit}`.trim() : formatNumber(v));
+  const fmtVal = (v: number) => `${numberLabel(v)} ${unit}`.trim();
 
   if (series.length === 0) return <ErrorLine message="Chart series is empty" />;
 
-  if (chartType === "pie" || chartType === "funnel") {
-    const first = series[0]!;
-    const slices = pieSlices(labels, first.values, 8);
-    const shares = percentages(slices.map((s) => s.value));
-    const maxVal = Math.max(1, ...slices.map((s) => s.value));
+  const config = { series, labels, unit };
+  if (chartType === "line" || chartType === "area" || chartType === "scatter" ||
+      (chartType === "bar" && (props.stacked === true || series.some(s => s.values.some(v => v != null && v < 0))))) {
+    return <Cartesian key={`${chartType}:${labels.length}`} {...config} kind={chartType} stacked={props.stacked === true} />;
+  }
+  if (chartType === "pie") return <Pie {...config} />;
+  if (chartType === "radar") return <Radar {...config} />;
+  if (chartType === "funnel") {
+    const stages = funnelStages(labels, series[0].values);
+    if (stages.length === 0) {
+      return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>No positive values</Text>;
+    }
     return (
       <View style={{ gap: 8 }}>
-        {slices.map((slice, idx) => {
-          const pct = chartType === "funnel" ? Math.round((slice.value / maxVal) * 100) : shares[idx] ?? 0;
-          return (
-            <View key={`${slice.label}:${idx}`} style={{ gap: 4 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{slice.label}</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {fmtVal(slice.value)} ({pct}%)
-                </Text>
-              </View>
-              <View
-                style={{
-                  height: 10,
-                  borderRadius: 5,
-                  backgroundColor: theme.colors.surface2,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  style={{
-                    width: `${Math.max(2, Math.min(100, pct))}%`,
-                    height: "100%",
-                    backgroundColor: toneColor(theme, first.tone),
-                    borderRadius: 5,
-                  }}
-                />
-              </View>
+        {stages.map((s, i) => (
+          <View key={i} style={{ gap: 4 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flexShrink: 1 }}>{s.label}</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {fmtVal(s.value)}
+                {s.ofFirst == null ? "" : ` · ${formatShare(s.ofFirst)}`}
+              </Text>
             </View>
-          );
-        })}
+            <View
+              style={{
+                height: 16,
+                borderRadius: 3,
+                alignSelf: "center",
+                width: `${s.width * 100}%`,
+                backgroundColor: toneColor(theme, series[0].tone),
+              }}
+            />
+          </View>
+        ))}
       </View>
     );
   }
@@ -245,7 +247,7 @@ export function Chart({ props }: { props: Props }) {
     const allNums = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
     const maxVal = Math.max(1, ...allNums);
     return (
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ gap: 4 }}>
           <View style={{ flexDirection: "row", gap: 4, paddingLeft: 80 }}>
             {labels.map((l, idx) => (
@@ -619,7 +621,7 @@ export function Timeline({ props }: { props: Props }) {
 }
 
 export function Calendar({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, compact } = useUiRuntime();
   const { events } = parseEvents(props.events);
   const requested = parseMonth(props.month);
   const today = useMemo(() => localToday(new Date()), []);
@@ -627,6 +629,7 @@ export function Calendar({ props }: { props: Props }) {
   const [month, setMonth] = useState(startMonth);
 
   const weeks = useMemo(() => monthWeeks(month, 1), [month]);
+  const agenda = useMemo(() => monthAgenda(events, month), [events, month]);
   const byDay = useMemo(() => {
     const map = new Map<string, typeof events>();
     for (const ev of events) {
@@ -652,20 +655,40 @@ export function Calendar({ props }: { props: Props }) {
         </Text>
         <View style={{ flexDirection: "row", gap: 6 }}>
           <Pressable
+            hitSlop={10}
             onPress={() => setMonth((m) => addMonths(m, -1))}
-            style={{ padding: 4, borderRadius: 4, backgroundColor: theme.colors.surface1 }}
+            style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 4, backgroundColor: theme.colors.surface1 }}
           >
             <Icon name="ChevronLeft" size={14} color={theme.colors.foreground} />
           </Pressable>
           <Pressable
+            hitSlop={10}
             onPress={() => setMonth((m) => addMonths(m, 1))}
-            style={{ padding: 4, borderRadius: 4, backgroundColor: theme.colors.surface1 }}
+            style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 4, backgroundColor: theme.colors.surface1 }}
           >
             <Icon name="ChevronRight" size={14} color={theme.colors.foreground} />
           </Pressable>
         </View>
       </View>
-      {weeks.map((week, wIdx) => (
+      {compact ? (
+        agenda.length === 0 ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>No events this month</Text>
+        ) : (
+          agenda.map((entry) => (
+            <View key={entry.key} style={{ flexDirection: "row", gap: 10, alignItems: "flex-start" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, width: 28, textAlign: "right" }}>{entry.day}</Text>
+              <View style={{ flex: 1, gap: 2 }}>
+                {entry.events.map((ev, eIdx) => (
+                  <Text key={eIdx} style={{ color: toneColor(theme, ev.tone), fontSize: 13, fontWeight: "500" }}>
+                    {ev.title}
+                  </Text>
+                ))}
+              </View>
+            </View>
+          ))
+        )
+      ) : null}
+      {(compact ? [] : weeks).map((week, wIdx) => (
         <View key={wIdx} style={{ flexDirection: "row", gap: 4 }}>
           {week.map((day, dIdx) => {
             const key = day === null ? "" : dayKey({ ...month, day });
@@ -728,7 +751,7 @@ export function CalendarHeatmap({ props }: { props: Props }) {
           {stats.peak ? ` · peak ${formatNumber(stats.peak.value)} (${dayLabel(stats.peak.day)})` : ""}
         </Text>
       </View>
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ flexDirection: "row", gap: 3 }}>
           {Array.from({ length: Math.min(53, layout.weeks) }, (_, w) => (
             <View key={w} style={{ gap: 3 }}>
@@ -758,7 +781,7 @@ export function CalendarHeatmap({ props }: { props: Props }) {
 }
 
 export function Tree({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const roots = useMemo(() => buildTree(list(props.items)), [props.items]);
   const initialOpen = useMemo(() => [...defaultExpanded(roots)], [roots]);
   const [openIds, setOpenIds] = usePersistedState<string[]>(
@@ -806,7 +829,7 @@ export function Tree({ props }: { props: Props }) {
                 size={13}
                 color={item.folder ? theme.colors.accent : theme.colors.foregroundMuted}
               />
-              <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+              <Text selectable style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
                 {item.label}
               </Text>
             </View>
@@ -829,7 +852,7 @@ export function Tree({ props }: { props: Props }) {
 const PROSE_LANGUAGES = new Set(["markdown", "md", "text", "txt"]);
 
 export function Code({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const toast = useToast();
   const code = text(props.code);
   const language = optionalText(props.language);
@@ -839,7 +862,7 @@ export function Code({ props }: { props: Props }) {
       selectable
       style={{
         color: theme.colors.foreground,
-        fontFamily: "monospace",
+        fontFamily: monoFont,
         fontSize: 12,
         lineHeight: 18,
       }}
@@ -869,7 +892,7 @@ export function Code({ props }: { props: Props }) {
           borderBottomColor: theme.colors.border,
         }}
       >
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: monoFont }}>
           {language ?? "code"}
         </Text>
         <Pressable
@@ -886,7 +909,7 @@ export function Code({ props }: { props: Props }) {
       {wrap ? (
         <View style={{ padding: 10 }}>{codeText}</View>
       ) : (
-        <ScrollView horizontal>
+        <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
           <View style={{ padding: 10 }}>{codeText}</View>
         </ScrollView>
       )}
@@ -895,10 +918,12 @@ export function Code({ props }: { props: Props }) {
 }
 
 export function Snippet({ props }: { props: Props }) {
-  const { theme, openFile } = useUiRuntime();
+  const { theme, monoFont, typography, openFile } = useUiRuntime();
   const filePath = text(props.path);
   const from = finiteNumber(props.from) ?? 1;
   const code = text(props.code);
+  const error = typeof props.error === "string" && props.error !== "" ? props.error : null;
+  const pending = error === null && (props.code === null || props.code === undefined);
   const lines = code.split("\n");
 
   return (
@@ -925,20 +950,31 @@ export function Snippet({ props }: { props: Props }) {
           borderBottomColor: theme.colors.border,
         }}
       >
-        <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontFamily: "monospace" }}>
+        <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontFamily: monoFont }}>
           {filePath}:{Math.round(from)}
         </Text>
       </Pressable>
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ padding: 10, gap: 1 }}>
-          {lines.map((line, idx) => (
+          {error !== null || pending ? (
+            <Text
+              style={{
+                color: error !== null ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                fontFamily: monoFont,
+                fontSize: 12,
+              }}
+            >
+              {error ?? "Loading…"}
+            </Text>
+          ) : null}
+          {(error !== null || pending ? [] : lines).map((line, idx) => (
             <View key={idx} style={{ flexDirection: "row", gap: 10 }}>
               <Text
                 style={{
-                  width: 34,
+                  width: Math.round(34 * (typography?.codeScale ?? 1)),
                   textAlign: "right",
                   color: theme.colors.foregroundMuted,
-                  fontFamily: "monospace",
+                  fontFamily: monoFont,
                   fontSize: 11.5,
                 }}
               >
@@ -948,7 +984,7 @@ export function Snippet({ props }: { props: Props }) {
                 selectable
                 style={{
                   color: theme.colors.foreground,
-                  fontFamily: "monospace",
+                  fontFamily: monoFont,
                   fontSize: 12,
                 }}
               >
@@ -963,7 +999,7 @@ export function Snippet({ props }: { props: Props }) {
 }
 
 export function Diff({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const patch = text(props.patch);
   const lines = patch.split("\n");
 
@@ -977,7 +1013,7 @@ export function Diff({ props }: { props: Props }) {
         overflow: "hidden",
       }}
     >
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ paddingVertical: 8, minWidth: "100%" }}>
           {lines.map((line, idx) => {
             const added = line.startsWith("+") && !line.startsWith("+++");
@@ -1002,7 +1038,7 @@ export function Diff({ props }: { props: Props }) {
                   selectable
                   style={{
                     color,
-                    fontFamily: "monospace",
+                    fontFamily: monoFont,
                     fontSize: 12,
                     lineHeight: 17,
                   }}

@@ -136,3 +136,16 @@ export function ratingValue(state: Value | undefined, max: number): number {
 export function starFill(value: number, index: number): number {
   return Math.min(1, Math.max(0, value - (index - 1)));
 }
+
+/** The Slider value for a touch at `x` px along a track `width` px wide, snapped to `step` and kept in [min, max]. */
+export function sliderValueAt(x: number, width: number, min: number, max: number, step: number): number {
+  if (!(width > 0)) return min;
+  const ratio = Math.min(1, Math.max(0, x / width));
+  const snapped = Math.round((ratio * (max - min)) / step) * step + min;
+  return Math.min(max, Math.max(min, Number(snapped.toFixed(6))));
+}
+
+/** Soft keyboard for an EditableTable cell: numeric columns get a number pad. */
+export function cellKeyboardType(type: string): "decimal-pad" | "default" {
+  return type === "number" ? "decimal-pad" : "default";
+}

@@ -1,7 +1,15 @@
 import { mkdir } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { checkSpec, lastTurnReply, renderReplyMarkdown, repairRequest } from "./shared/fallback";
+import { checkSpec, lastTurnReply, renderReplyMarkdown, repairRequest, turnReply } from "./shared/fallback";
+import {
+  canDeferInstructions,
+  DEFERRED_INSTRUCTIONS_KEY,
+  hasDeferredInstructions,
+  shouldSkipSpawnedAgent,
+} from "./shared/agent-scope";
 import { buildFullInstructions, GENUI_MARKER } from "./shared/instructions";
+
+import { GENUI_OFF_ENV, genuiOptedOut } from "./shared/opt-out";
 import {
   appendDemoRpc,
   checkUiRpc,
@@ -78,15 +86,18 @@ const REPAIR_PAGE_FULL = 40;
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(genuiSettings);
   let webLookupsEnabled = true;
+  let repairEnabled = true;
 
   void settings.read().then((state) => {
     if (state.status !== "ready") return;
     webLookupsEnabled = state.values.webLookups;
+    repairEnabled = state.values.autoInstructions && state.values.autoRepair;
     setExtraLoadFolders(parseFolders(state.values.extraFolders));
   });
   const unsubscribeSettings = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     webLookupsEnabled = state.values.webLookups;
+    repairEnabled = state.values.autoInstructions && state.values.autoRepair;
     setExtraLoadFolders(parseFolders(state.values.extraFolders));
   });
 
@@ -106,12 +117,28 @@ export default function contribute(server: PluginServerContext) {
   const cleanups: Array<() => void> = [];
 
   cleanups.push(server.before("agent.create", async ({ request }) => {
+    // Surfaces that draw replies as plain Markdown (paseo-bots chats) show ```ui blocks as raw code,
+    // so their agents must not be told to write them. The agent.create payload carries only config and
+    // env (no labels), so read the system prompt: paseo-bots always opens it with its persona line, and
+    // any agent can opt out by putting GENUI_OFF_MARKER in its system prompt.
+    const prompt = request.config.systemPrompt ?? "";
+    if (genuiOptedOut(prompt)) {
+      // The session_open payload has no system prompt, so flag the agent through its env for the tool check there.
+      return { ...request, env: { ...request.env, [GENUI_OFF_ENV]: "1" } };
+    }
     const current = await settings.read();
     if (current.status === "ready" && !current.values.autoInstructions) return;
-    const webOn = current.status === "ready" ? current.values.webLookups : true;
-    const extraFolders = current.status === "ready" ? parseFolders(current.values.extraFolders) : [];
     const existing = request.config.systemPrompt ?? "";
     if (existing.includes(GENUI_MARKER)) return;
+    // The create request has no labels, so a child agent can only be told apart when its session
+    // opens. Leave the instructions for that hook, but only on a host that will deliver them there;
+    // on an older host keep adding them now, so no agent ever loses them.
+    if (current.status === "ready" && current.values.skipSpawnedAgents && canDeferInstructions(request)) {
+      const stored = (request as { metadata?: Record<string, unknown> }).metadata;
+      return { ...request, metadata: { ...stored, [DEFERRED_INSTRUCTIONS_KEY]: true } } as unknown as typeof request;
+    }
+    const webOn = current.status === "ready" ? current.values.webLookups : true;
+    const extraFolders = current.status === "ready" ? parseFolders(current.values.extraFolders) : [];
     return {
       ...request,
       config: {
@@ -121,33 +148,49 @@ export default function contribute(server: PluginServerContext) {
     };
   }));
 
+  // Last timeline sequence seen when each agent's turn began, so a turn not started by a
+  // user_message (a queued or injected prompt) does not read the previous turn's reply.
+  const turnStart = new Map<string, Promise<number | undefined>>();
+  cleanups.push(server.on("agent.turn_started", (event, { paseo }) => {
+    if (event.agent.parentAgentId || !repairEnabled) return;
+    const start = paseo.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", limit: 1 })
+      .then((page) => page.error ? undefined : (page.entries.at(-1)?.seqEnd ?? 0))
+      .catch(() => undefined);
+    turnStart.set(event.agent.id, start);
+  }));
+
   // A ```ui block that fails shows the user an error box. Send the errors back so the
   // agent rewrites the block; one attempt per user message, so a failed fix cannot loop.
   cleanups.push(server.on("agent.turn_ended", async (event, { paseo }) => {
+    const pendingStart = turnStart.get(event.agent.id);
+    turnStart.delete(event.agent.id);
     if (event.outcome.kind !== "completed" || event.agent.parentAgentId) return;
     const current = await settings.read();
     if (current.status === "ready" && (!current.values.autoInstructions || !current.values.autoRepair)) return;
+    const start = await pendingStart;
     const agent = paseo.agents.ref(event.agent.id);
-    // Most turns fit in a short page; only a longer turn needs the full one.
-    let turn: ReturnType<typeof lastTurnReply> = null;
+    // A short page must contain both the turn boundary and the last user
+    // message (for the repair-loop guard), unless it contains the whole timeline.
     for (const limit of [REPAIR_PAGE_SHORT, REPAIR_PAGE_FULL]) {
       const page = await agent.timeline.refetch({ direction: "tail", limit });
       if (page.error) return;
-      // A short page that ends early holds the whole timeline. The full page is read as the
-      // turn even without a user message in it, as before.
-      turn = lastTurnReply(
-        page.entries.map((entry) => entry.item),
-        page.entries.length < limit || limit === REPAIR_PAGE_FULL,
-      );
-      if (turn !== null) break;
+      const whole = page.entries.length < limit;
+      const lastUser = page.entries.findLast((entry) => entry.item.type === "user_message");
+      const first = page.entries[0];
+      if (!whole && limit === REPAIR_PAGE_SHORT &&
+          (lastUser === undefined || (start !== undefined && first && first.seqStart > start))) continue;
+      const turn = lastTurnReply(page.entries.map((entry) => entry.item), true);
+      if (turn === null || turn.repair) return;
+      const reply = start === undefined ? turn.reply : turnReply(page.entries, start);
+      const request = await repairRequest(reply, (req) => loadAgentFile(paseo, event.agent.id, req.path, req));
+      if (request !== null) await agent.send(request);
+      return;
     }
-    if (turn === null || turn.repair) return;
-    const request = await repairRequest(turn.reply, (req) => loadAgentFile(paseo, event.agent.id, req.path, req));
-    if (request !== null) await agent.send(request);
   }));
 
   // An archived agent's replies are gone, so the cards it kept go too.
   cleanups.push(server.on("agent.archived", async ({ agent }) => {
+    turnStart.delete(agent.id);
     await removeKeptForAgent(agent.id).catch(() => undefined);
   }));
 
@@ -159,14 +202,25 @@ export default function contribute(server: PluginServerContext) {
 
   cleanups.push(server.before("agent.session_open", async ({ request }) => {
     const current = await settings.read();
-    const renderTool = current.status !== "ready" || current.values.autoInstructions;
+    const { [GENUI_OFF_ENV]: optedOut, ...env } = request.env;
+    const renderTool = optedOut !== "1" && (current.status !== "ready" || current.values.autoInstructions);
     const storageDir = agentStorageDir(request.agentId);
     await mkdir(storageDir, { recursive: true }).catch(() => undefined);
     return {
       ...request,
+      ...(hasDeferredInstructions((request as { metadata?: Record<string, unknown> }).metadata) && renderTool &&
+        !shouldSkipSpawnedAgent(true, request.labels) ? {
+          appendSystemPrompt: [
+            ...((request as { appendSystemPrompt?: string[] }).appendSystemPrompt ?? []),
+            buildFullInstructions(
+              current.status === "ready" ? current.values.webLookups : true,
+              current.status === "ready" ? parseFolders(current.values.extraFolders) : [],
+            ),
+          ],
+        } : {}),
       tools: renderTool ? [...request.tools, renderUiTool] : request.tools,
       env: {
-        ...request.env,
+        ...env,
         BB_THREAD_STORAGE: storageDir,
         PASEO_THREAD_STORAGE: storageDir,
       },
@@ -272,6 +326,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     for (const cleanup of cleanups) cleanup();
+    turnStart.clear();
     unsubscribeSettings();
     clearProjectCaches();
   };

@@ -36,7 +36,9 @@ import type { ImageUrl, TextFile } from "./runtime";
 
 export type FileScope = { readonly agentId: string } | "gallery";
 
-type LoadedMedia = { ok: true; dataUrl: string } | { ok: false; error: string; off?: boolean };
+type LoadedMedia =
+  | { ok: true; dataUrl: string; width?: number; height?: number }
+  | { ok: false; error: string; off?: boolean };
 
 interface Loaders {
   data(path: string, raw: boolean | undefined): Promise<LoadedData>;
@@ -137,7 +139,8 @@ export function useImageLoader(scope: FileScope): (src: string) => Promise<Image
       const cached = images.current.get(src);
       if (cached !== undefined) return cached;
       const pending = loaders.image(src).then(
-        (loaded): ImageUrl => (loaded.ok ? { ok: true, url: loaded.dataUrl } : loaded),
+        (loaded): ImageUrl =>
+          loaded.ok ? { ok: true, url: loaded.dataUrl, width: loaded.width, height: loaded.height } : loaded,
         (cause: unknown): ImageUrl => ({
           ok: false,
           error: cause instanceof Error ? cause.message : String(cause),

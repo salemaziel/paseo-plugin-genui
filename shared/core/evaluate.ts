@@ -16,6 +16,7 @@ import {
   type Kind,
 } from "./validate";
 import { defineClass } from "./define-class";
+import { isOpenableUrl } from "../logic/paseo-link";
 
 /** Longest string any operation may produce; repeated doubling would otherwise exhaust memory. */
 const MAX_STRING_LENGTH = 100_000;
@@ -102,6 +103,27 @@ type PlainObject = { readonly [key: string]: Value };
 /** A spec-language or loaded-data object, as opposed to interpreter-made nodes, actions and bindings. */
 export function isPlainObject(value: Value): value is PlainObject {
   return kindOf(value) === "object";
+}
+
+function isSeriesValues(value: Value | undefined): value is readonly (number | null)[] {
+  return value !== undefined && isList(value) && value.every((n) => typeof n === "number" || n === null);
+}
+
+// Accept the common [{name, values}] / [{name, data}] shorthand at the
+// interpreter boundary so the renderer and Markdown fallback see the same map.
+function namedSeries(rows: readonly Value[]): PlainObject | undefined {
+  const series: Record<string, Value> = Object.create(null);
+  for (const row of rows) {
+    if (!isPlainObject(row)) return undefined;
+    const { name, values, data, tone } = row as PlainObject;
+    if (typeof name !== "string" || !name.trim() || Object.hasOwn(series, name)) return undefined;
+    if ((FORBIDDEN_PROPERTIES as readonly string[]).includes(name)) return undefined;
+    if (values !== undefined && data !== undefined) return undefined;
+    const points = values ?? data;
+    if (!isSeriesValues(points)) return undefined;
+    series[name] = tone === undefined ? points : { values: points, tone };
+  }
+  return series;
 }
 
 function isNode(value: Value): value is UiNode {
@@ -534,10 +556,19 @@ const Interpreter = defineClass(
           if (isList(value)) return value;
           break;
         case "series": {
-          const isNumbers = (item: Value) => isList(item) && item.every((n) => typeof n === "number" || n === null);
-          // A named series is a list of numbers or {values, tone?}, as the catalog documents and Chart renders.
-          const isEntry = (item: Value) => isNumbers(item) || (isPlainObject(item) && isNumbers((item as Readonly<Record<string, Value>>).values ?? null));
-          if (isNumbers(value) || (isPlainObject(value) && Object.values(value).every(isEntry))) return value;
+          if (isList(value)) {
+            if (isSeriesValues(value)) return value;
+            const named = namedSeries(value);
+            if (named) return named;
+            throw new RuntimeError(
+              arg.pos,
+              `${label} list needs numbers or uniquely named rows like [{name: "Sales", values: [1, 2]}]`,
+            );
+          } else if (isPlainObject(value)) {
+            const isEntry = (item: Value) =>
+              isSeriesValues(item) || (isPlainObject(item) && isSeriesValues((item as PlainObject).values));
+            if (Object.values(value).every(isEntry)) return value;
+          }
           break;
         }
         case "any":
@@ -559,7 +590,7 @@ const Interpreter = defineClass(
           out.push(item);
         } else if (isAction(item) && item.type !== "set") {
           // A bare action where a component belongs: render it as the Button the agent meant.
-          const text = item.type === "openUrl" ? `Open ${new URL(item.url).host}` : item.type === "copy" ? "Copy" : item.text;
+          const text = item.type === "openUrl" ? (item.url.startsWith("paseo:") ? "Open in Paseo" : `Open ${new URL(item.url).host}`) : item.type === "copy" ? "Copy" : item.text;
           out.push(this.node("Button", `${key}.${out.length}`, { label: text, action: [item], variant: null, icon: null }, pos));
         } else {
           throw new RuntimeError(pos, `${label} must be components or text, got ${describe(item)}`);
@@ -606,7 +637,7 @@ const Interpreter = defineClass(
         case "Queue":
           return { kind: "action", type: "queue", text };
         case "OpenUrl":
-          if (!/^https?:\/\//i.test(text)) throw new RuntimeError(first.pos, "OpenUrl needs an http:// or https:// URL");
+          if (!isOpenableUrl(text)) throw new RuntimeError(first.pos, "OpenUrl needs an http(s):// URL or a safe paseo:// route (h/<server>/agent|workspace/<id>, settings/...)");
           return { kind: "action", type: "openUrl", url: text };
       }
       throw new RuntimeError(call.pos, `unknown action \`${call.name}\``);

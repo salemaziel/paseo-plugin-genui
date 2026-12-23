@@ -1,6 +1,6 @@
 {
   "name": "paseo-plugin-genui",
-  "version": "0.3.3",
+  "version": "0.4.1",
   "description": "Paseo plugin: agents answer with charts, diagrams, maps, plans and forms rendered inline in the chat.",
   "keywords": [
     "paseo",
@@ -45,6 +45,7 @@
     "@types/react": "~19.2.0",
     "react": "19.1.0",
     "react-native": "0.81.5",
+    "react-test-renderer": "^19.1.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.11",
     "zod": "^4.4.3"

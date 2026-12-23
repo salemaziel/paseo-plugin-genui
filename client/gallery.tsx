@@ -6,10 +6,11 @@ import {
   type PluginSidebarItemProps,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
+import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { ScrollView } from "./host-scroll";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { COMPONENTS, componentSignature, type ComponentGroup, type ComponentName } from "../shared/core/catalog";
 
 const COMPONENT_COUNT = Object.keys(COMPONENTS).length;
@@ -17,7 +18,8 @@ import { componentsIn, GALLERY_GROUPS, searchComponents } from "../shared/logic/
 import { galleryGetRpc, galleryListRpc } from "../shared/rpc";
 import { genuiSettings } from "../shared/settings";
 import { SpecBlockView } from "./live-ui";
-import type { UiRuntime } from "./runtime";
+import { useTypography, type UiRuntime } from "./runtime";
+import { Text, TextInput, TypographyProvider } from "./typography";
 
 const PLAYGROUND_SPEC = `$seats = 12
 $plan = "Pro"
@@ -99,6 +101,8 @@ function GalleryBody({
   initialComponent: string | null;
 }) {
   const listGallery = useRpc(galleryListRpc);
+  const typography = useTypography(theme, platform);
+  const monoFont = typography.monoFont;
   const [files, setFiles] = useState<string[]>([]);
   const [activeGroup, setActiveGroup] = useState<ComponentGroup>("Layout");
   const [selectedComponent, setSelectedComponent] = useState<ComponentName | null>(
@@ -148,16 +152,17 @@ function GalleryBody({
   );
 
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-      contentContainerStyle={{
-        padding: compact ? 14 : 24,
-        gap: 16,
-        maxWidth: 960,
-        width: "100%",
-        alignSelf: "center",
-      }}
-    >
+    <TypographyProvider value={typography}>
+      <ScrollView
+        style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+        contentContainerStyle={{
+          padding: compact ? 14 : 24,
+          gap: 16,
+          maxWidth: 960,
+          width: "100%",
+          alignSelf: "center",
+        }}
+      >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <View style={{ gap: 2, flex: 1 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: compact ? 18 : 22, fontWeight: "700" }}>
@@ -234,7 +239,7 @@ function GalleryBody({
               borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface1,
               color: theme.colors.foreground,
-              fontFamily: "monospace",
+              fontFamily: monoFont,
               fontSize: 12.5,
               padding: 12,
               textAlignVertical: "top",
@@ -276,7 +281,7 @@ function GalleryBody({
               }}
             />
 
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
               <View style={{ flexDirection: "row", gap: 6 }}>
                 {GALLERY_GROUPS.map((group) => {
                   const active = !selectedComponent && !query.trim() && activeGroup === group;
@@ -332,7 +337,7 @@ function GalleryBody({
                       style={{
                         color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                         fontSize: 11.5,
-                        fontFamily: "monospace",
+                        fontFamily: monoFont,
                       }}
                     >
                       {comp}
@@ -350,6 +355,7 @@ function GalleryBody({
                 name={comp}
                 files={byComponent.get(comp) ?? []}
                 theme={theme}
+                monoFont={monoFont}
                 compact={compact}
                 platform={platform}
                 playAudio={playAudio}
@@ -359,7 +365,8 @@ function GalleryBody({
           </View>
         </>
       )}
-    </ScrollView>
+      </ScrollView>
+    </TypographyProvider>
   );
 }
 
@@ -367,6 +374,7 @@ function GalleryComponentSection({
   name,
   files,
   theme,
+  monoFont,
   compact,
   platform,
   playAudio,
@@ -375,6 +383,7 @@ function GalleryComponentSection({
   name: ComponentName;
   files: readonly string[];
   theme: PluginTheme;
+  monoFont: string;
   compact: boolean;
   platform: "ios" | "android" | "web";
   playAudio: UiRuntime["playAudio"];
@@ -390,7 +399,7 @@ function GalleryComponentSection({
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>{name}</Text>
           <Text
             selectable
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: "monospace" }}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: monoFont }}
           >
             {componentSignature(name)}
           </Text>

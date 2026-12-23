@@ -47,6 +47,8 @@ Card("Estimate", [
 
 Paseo renders a card with a plan switch, a seat slider, and a live total. Moving the slider recomputes the total in place without another model call. Clicking the button sends your choice back to the agent.
 
+If ```ui blocks show as raw code while `render_ui` cards render, another plugin is claiming the reply first: Paseo hands each assistant message to one plugin, in plugin id order. With better-paseo, turn on **Let genui render interactive replies** in its settings.
+
 ## Replies you build
 
 Cards can collect a reply before anything is sent. A button with `Queue(text)` adds its text to your reply instead of sending it. `comments: true` adds a Comment action to each item of a Plan, Steps, List, Table, Findings, Decision or OptionCards, and `editable: true` lets you rewrite an item's text. `Other()` opens a box for anything the agent did not offer. A pill in the composer shows what is queued; the next Send, or Send now in the pill, sends it all as one message.
@@ -87,3 +89,9 @@ paseo plugin reload genui
 ## License
 
 [Apache-2.0](LICENSE). Original DSL, component catalog, and gallery examples by [ComicBit](https://github.com/ComicBit/bb-plugin-genui). Excalifont is under the SIL Open Font License (`assets/fonts/Excalifont-OFL.txt`).
+
+### Spawned agents
+
+The opt-in **Skip agents started by other agents** setting omits automatic instructions for new agents with a `paseo.parent-agent-id` label. It defaults off. Top-level agents and user-facing handoffs labeled `usage-router=handoff` keep the reference. Existing agents are unchanged.
+
+The setting needs Paseo 0.18 or later, because the instructions are added when the agent's session opens. On older hosts the switch is hidden and every new agent gets its instructions when it is created, as before.

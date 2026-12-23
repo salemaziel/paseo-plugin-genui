@@ -1,6 +1,8 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
+import { ScrollView } from "../host-scroll";
 import React, { useContext, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { finiteNumber, list, nodes, optionalText, text, type Props } from "../../shared/logic/values";
 import { isButtonLike, RenderNode, RenderNodes } from "../node-renderer";
 import { CardDepthContext, propsKey, usePersistedState, useUiRuntime } from "../runtime";
@@ -21,6 +23,8 @@ export function Card({ props }: { props: Props }) {
           backgroundColor: depth === 0 ? theme.colors.surface1 : theme.colors.surface2,
           padding: compact ? 12 : 16,
           gap: compact ? 10 : 12,
+          minWidth: 0,
+          maxWidth: "100%",
         }}
       >
         {title !== null && title.trim() !== "" ? (
@@ -35,7 +39,7 @@ export function Card({ props }: { props: Props }) {
             {title}
           </Text>
         ) : null}
-        <View style={{ gap: compact ? 8 : 10 }}>
+        <View style={{ gap: compact ? 8 : 10, minWidth: 0 }}>
           <RenderNodes nodes={children} />
         </View>
       </View>
@@ -55,10 +59,15 @@ export function Row({ props }: { props: Props }) {
         flexWrap: "wrap",
         gap: compact ? 8 : 12,
         alignItems: "stretch",
+        minWidth: 0,
+        maxWidth: "100%",
       }}
     >
       {children.map((child, idx) => (
-        <View key={`${child.key}:${idx}`} style={compact ? { width: "100%" } : { flex: 1, minWidth: 160 }}>
+        <View
+          key={`${child.key}:${idx}`}
+          style={compact ? { width: "100%", minWidth: 0 } : { flex: 1, minWidth: 160, maxWidth: "100%" }}
+        >
           <RenderNode node={child} />
         </View>
       ))}
@@ -70,7 +79,7 @@ export function Stack({ props }: { props: Props }) {
   const { compact } = useUiRuntime();
   const children = nodes(props.children);
   return (
-    <View style={{ gap: compact ? 8 : 10 }}>
+    <View style={{ gap: compact ? 8 : 10, minWidth: 0 }}>
       <RenderNodes nodes={children} />
     </View>
   );
@@ -86,11 +95,11 @@ export function Grid({ props }: { props: Props }) {
     rows.push(children.slice(i, i + cols));
   }
   return (
-    <View style={{ gap: compact ? 8 : 10 }}>
+    <View style={{ gap: compact ? 8 : 10, minWidth: 0, maxWidth: "100%" }}>
       {rows.map((row, rIdx) => (
-        <View key={rIdx} style={{ flexDirection: compact ? "column" : "row", gap: compact ? 8 : 10 }}>
+        <View key={rIdx} style={{ flexDirection: compact ? "column" : "row", gap: compact ? 8 : 10, minWidth: 0 }}>
           {row.map((child, cIdx) => (
-            <View key={`${child.key}:${cIdx}`} style={{ flex: 1 }}>
+            <View key={`${child.key}:${cIdx}`} style={{ flex: 1, minWidth: 0 }}>
               <RenderNode node={child} />
             </View>
           ))}
@@ -113,8 +122,8 @@ export function Tabs({ props }: { props: Props }) {
   const activeChild = children[activeIdx];
 
   return (
-    <View style={{ gap: 10 }}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+    <View style={{ gap: 10, minWidth: 0, maxWidth: "100%" }}>
+      <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} style={{ width: "100%", minWidth: 0 }}>
         <View
           style={{
             flexDirection: "row",
@@ -152,7 +161,11 @@ export function Tabs({ props }: { props: Props }) {
           })}
         </View>
       </ScrollView>
-      {activeChild ? <RenderNode node={activeChild} /> : null}
+      {activeChild ? (
+        <View style={{ minWidth: 0 }}>
+          <RenderNode key={activeIdx} node={activeChild} />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -172,6 +185,8 @@ export function Details({ props }: { props: Props }) {
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
         overflow: "hidden",
+        minWidth: 0,
+        maxWidth: "100%",
       }}
     >
       <Pressable
@@ -202,6 +217,7 @@ export function Details({ props }: { props: Props }) {
             borderTopColor: theme.colors.border,
             padding: 12,
             gap: 8,
+            minWidth: 0,
           }}
         >
           <RenderNodes nodes={children} />
@@ -228,7 +244,7 @@ export function Carousel({ props }: { props: Props }) {
   const { compact } = useUiRuntime();
   const children = nodes(props.children);
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={!compact}>
+    <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator style={{ width: "100%", minWidth: 0 }}>
       <View style={{ flexDirection: "row", gap: 12, paddingVertical: 2 }}>
         {children.map((child, idx) => (
           <View key={`${child.key}:${idx}`} style={{ width: compact ? 260 : 320 }}>

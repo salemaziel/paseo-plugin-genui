@@ -1,7 +1,8 @@
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Image as RNImage, Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Image as RNImage, type LayoutChangeEvent, Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { fitView, project, tileZoom, toScreen, visibleTiles, zoomAround } from "../../shared/logic/mapMath";
 import { hotspotPoints, imageRef } from "../../shared/logic/references-model";
 import { asRecord, finiteNumber, list, optionalText, text, type Props } from "../../shared/logic/values";
@@ -94,7 +95,13 @@ function GalleryLightbox({
     };
   }, [item.query, item.src, loadImage]);
 
-  const result = item.query ? (found === null ? null : found.ok ? { ok: true as const, url: found.image.url } : found) : loaded;
+  const result = item.query
+    ? found === null
+      ? null
+      : found.ok
+        ? { ok: true as const, url: found.image.url, width: found.image.width, height: found.image.height }
+        : found
+    : loaded;
   const failed = result !== null && !result.ok;
   // The tile already shows why the image failed, so a failed lookup just closes.
   useEffect(() => {
@@ -102,7 +109,17 @@ function GalleryLightbox({
   }, [failed, onClose]);
 
   if (result === null || !result.ok) return null;
-  return <ImageLightbox uri={result.url} title={item.caption ?? item.query ?? item.src ?? "Image"} onClose={onClose} />;
+  return (
+    <ImageLightbox
+      // Every bit of viewer state (size, zoom, pan, drag) belongs to one image: a new URL starts fresh.
+      key={result.url}
+      uri={result.url}
+      width={result.width}
+      height={result.height}
+      title={item.caption ?? item.query ?? item.src ?? "Image"}
+      onClose={onClose}
+    />
+  );
 }
 
 export function Gallery({ props }: { props: Props }) {
@@ -227,15 +244,26 @@ export function MapView({ props }: { props: Props }) {
     };
   }, [geocode, places]);
 
-  const mapSize = { width: 520, height: 220 };
+  const [containerWidth, setContainerWidth] = useState(0);
+  const onMapLayout = useCallback((event: LayoutChangeEvent) => {
+    const measured = Math.floor(event.nativeEvent.layout.width);
+    if (measured > 0) {
+      setContainerWidth((prev) => (prev === measured ? prev : measured));
+    }
+  }, []);
+
+  const mapSize = useMemo(
+    () => ({ width: containerWidth > 0 ? containerWidth : 520, height: 220 }),
+    [containerWidth],
+  );
   const worldPoints = useMemo(() => resolved.map((p) => project(p.lat, p.lng)), [resolved]);
-  const fitted = useMemo(() => fitView(worldPoints, mapSize, 36, 15), [worldPoints]);
+  const fitted = useMemo(() => fitView(worldPoints, mapSize, 36, 15), [worldPoints, mapSize]);
   const [zoomDelta, setZoomDelta] = useState(0);
   const view = useMemo(
     () => zoomAround(fitted, fitted.zoom + zoomDelta, { left: mapSize.width / 2, top: mapSize.height / 2 }, mapSize),
-    [fitted, zoomDelta],
+    [fitted, zoomDelta, mapSize],
   );
-  const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view]);
+  const tiles = useMemo(() => visibleTiles(view, mapSize, tileZoom(view)), [view, mapSize]);
   const [tileData, setTileData] = useState<ReadonlyMap<string, string>>(new Map());
   const requestedTiles = useRef(new Set<string>());
   const mountedRef = useRef(true);
@@ -276,7 +304,10 @@ export function MapView({ props }: { props: Props }) {
       }}
     >
       {resolved.length > 0 ? (
-        <View style={{ width: "100%", height: mapSize.height, backgroundColor: theme.colors.surface1, overflow: "hidden" }}>
+        <View
+          onLayout={onMapLayout}
+          style={{ width: "100%", height: mapSize.height, backgroundColor: theme.colors.surface1, overflow: "hidden" }}
+        >
           {tiles.map((tile) => {
             const uri = tileData.get(`${tile.z}/${tile.x}/${tile.y}`);
             return uri ? (
@@ -322,8 +353,8 @@ export function MapView({ props }: { props: Props }) {
             <Pressable
               onPress={() => setZoomDelta((d) => d + 1)}
               style={{
-                width: 26,
-                height: 26,
+                width: 44,
+                height: 44,
                 borderRadius: 6,
                 backgroundColor: theme.colors.surface0,
                 alignItems: "center",
@@ -335,8 +366,8 @@ export function MapView({ props }: { props: Props }) {
             <Pressable
               onPress={() => setZoomDelta((d) => d - 1)}
               style={{
-                width: 26,
-                height: 26,
+                width: 44,
+                height: 44,
                 borderRadius: 6,
                 backgroundColor: theme.colors.surface0,
                 alignItems: "center",

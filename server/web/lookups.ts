@@ -2,7 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { WebCache, type CacheEntry } from "./cache";
 import { foundImageSchema, pickImage, searchUrl, type FoundImage } from "./commons";
 import { geocodeUrl, locatedSchema, pickLocation, type Located } from "./geocode";
-import { declaresImage, sniffImage } from "./image";
+import { declaresImage, imageSize, sniffImage } from "./image";
 import { safeGet, type Fetched, type GetOptions } from "./net";
 
 export const MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -16,7 +16,9 @@ const GEOCODE_SPACING_MS = 1_100;
 export const MAX_TILE_ZOOM = 19;
 
 export type WebFailure = { readonly ok: false; readonly error: string; readonly off?: boolean };
-export type WebImage = { readonly ok: true; readonly dataUrl: string } | WebFailure;
+export type WebImage =
+  | { readonly ok: true; readonly dataUrl: string; readonly width?: number; readonly height?: number }
+  | WebFailure;
 export type WebSearch = { readonly ok: true; readonly image: FoundImage } | WebFailure;
 export type WebPlace = ({ readonly ok: true } & Located) | WebFailure;
 
@@ -41,8 +43,8 @@ function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
   };
 }
 
-function dataUrl(mime: string, body: Buffer): string {
-  return `data:${mime};base64,${body.toString("base64")}`;
+function loadedImage(mime: string, body: Buffer): WebImage {
+  return { ok: true, dataUrl: `data:${mime};base64,${body.toString("base64")}`, ...imageSize(body) };
 }
 
 function parseJson(body: Buffer): unknown {
@@ -129,12 +131,12 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
       const hit = cached(key);
       const hitMime = hit === null ? null : metaOf(hit).mime;
       if (hit !== null && !hit.expired && typeof hitMime === "string") {
-        return { ok: true, dataUrl: dataUrl(hitMime, hit.body) };
+        return loadedImage(hitMime, hit.body);
       }
       const fetched = await images(() => safeGet(url, imageRequest));
       if (!fetched.ok) {
         return hit !== null && typeof hitMime === "string"
-          ? { ok: true, dataUrl: dataUrl(hitMime, hit.body) }
+          ? loadedImage(hitMime, hit.body)
           : fetched;
       }
       const mime = sniffImage(fetched.body);
@@ -142,7 +144,7 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
         return { ok: false, error: "the link is not a png, jpeg, gif, webp, avif or svg image" };
       }
       store(() => cache.put(key, fetched.body, JSON.stringify({ mime }), IMAGE_TTL_MS));
-      return { ok: true, dataUrl: dataUrl(mime, fetched.body) };
+      return loadedImage(mime, fetched.body);
     });
   }
 
@@ -217,7 +219,7 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
     return once(key, async (): Promise<WebImage> => {
       const hit = cached(key);
       const meta = hit === null ? {} : metaOf(hit);
-      if (hit !== null && !hit.expired) return { ok: true, dataUrl: dataUrl("image/png", hit.body) };
+      if (hit !== null && !hit.expired) return loadedImage("image/png", hit.body);
       const validators: Record<string, string> = {};
       if (hit !== null && typeof meta.etag === "string") validators["if-none-match"] = meta.etag;
       if (hit !== null && typeof meta.lastModified === "string") validators["if-modified-since"] = meta.lastModified;
@@ -229,10 +231,10 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
           headers: validators,
         }),
       );
-      if (!fetched.ok) return hit !== null ? { ok: true, dataUrl: dataUrl("image/png", hit.body) } : fetched;
+      if (!fetched.ok) return hit !== null ? loadedImage("image/png", hit.body) : fetched;
       if (fetched.status === 304 && hit !== null) {
         store(() => cache.renew(key, hit.meta, TILE_TTL_MS));
-        return { ok: true, dataUrl: dataUrl("image/png", hit.body) };
+        return loadedImage("image/png", hit.body);
       }
       if (sniffImage(fetched.body) !== "image/png") {
         return { ok: false, error: "the tile server sent something other than a png" };
@@ -240,7 +242,7 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
       const etag = fetched.headers.etag;
       const lastModified = fetched.headers["last-modified"];
       store(() => cache.put(key, fetched.body, JSON.stringify({ etag, lastModified }), TILE_TTL_MS));
-      return { ok: true, dataUrl: dataUrl("image/png", fetched.body) };
+      return loadedImage("image/png", fetched.body);
     });
   }
 

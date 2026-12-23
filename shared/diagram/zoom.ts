@@ -83,6 +83,23 @@ export function fitBothScale(natural: Size, viewport: Size, padding = 0): number
   return Math.min(width / natural.width, height / natural.height);
 }
 
+/**
+ * The scale the pop-out draws at: the fit to the measured stage, times the
+ * reader's zoom. The fit already fills the window, so it subsumes the system
+ * font scale that the content-sized dialog used to apply on its own.
+ */
+export function popOutScale(natural: Size, stage: Size, zoom: number, padding = 0): number {
+  return fitBothScale(natural, stage, padding) * zoom;
+}
+
+/**
+ * The height a drawing really takes. A sequence diagram wraps its labels at
+ * render time, so once its measured height is known that beats the layout's.
+ */
+export function drawingHeight(layoutHeight: number, measured?: number): number {
+  return measured !== undefined && measured > 0 ? measured : layoutHeight;
+}
+
 export interface ToolbarState {
   zoomIn: boolean;
   zoomOut: boolean;

@@ -1,8 +1,10 @@
-import { Icon, TextInput, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/react-native";
+import { Icon, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
+import { ScrollView } from "../host-scroll";
 import { InlineMarkdown } from "../markdown";
 import React, { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text, TextInput } from "../typography";
 import { formatRatio, readBenchmark } from "../../shared/core/benchmark";
 import {
   coverageTone,
@@ -45,7 +47,7 @@ import { propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime
 import { useItemFeedback } from "./feedback";
 
 export function Logs({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const parsed = useMemo(() => readLogs(props.output), [props.output]);
   const command = optionalText(props.command);
   const exit = finiteNumber(props.exit);
@@ -91,7 +93,7 @@ export function Logs({ props }: { props: Props }) {
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {command ? (
-            <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+            <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
               $ {command}
             </Text>
           ) : (
@@ -148,7 +150,7 @@ export function Logs({ props }: { props: Props }) {
           }}
         />
       </View>
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ padding: 10, gap: 2 }}>
           {shown.map((line) => {
             const color =
@@ -164,13 +166,13 @@ export function Logs({ props }: { props: Props }) {
                     width: 34,
                     textAlign: "right",
                     color: theme.colors.foregroundMuted,
-                    fontFamily: "monospace",
+                    fontFamily: monoFont,
                     fontSize: 11,
                   }}
                 >
                   {line.number}
                 </Text>
-                <Text selectable style={{ color, fontFamily: "monospace", fontSize: 11.5 }}>
+                <Text selectable style={{ color, fontFamily: monoFont, fontSize: 11.5 }}>
                   {line.text}
                 </Text>
               </View>
@@ -183,7 +185,7 @@ export function Logs({ props }: { props: Props }) {
 }
 
 export function StackTrace({ props }: { props: Props }) {
-  const { theme, openFile } = useUiRuntime();
+  const { theme, monoFont, openFile } = useUiRuntime();
   const parsed = useMemo(() => readTrace(props.trace), [props.trace]);
   const title = optionalText(props.title);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -205,7 +207,7 @@ export function StackTrace({ props }: { props: Props }) {
       ) : null}
       {trace.sections.map((sec, sIdx) => (
         <View key={sIdx} style={{ gap: 6 }}>
-          <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700", fontFamily: "monospace" }}>
+          <Text selectable style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700", fontFamily: monoFont }}>
             {sec.type ? `${sec.type}: ${sec.message}` : sec.message}
           </Text>
           <View style={{ gap: 4 }}>
@@ -228,7 +230,7 @@ export function StackTrace({ props }: { props: Props }) {
                     selectable
                     style={{
                       color: frame.app ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontFamily: "monospace",
+                      fontFamily: monoFont,
                       fontSize: 11.5,
                     }}
                   >
@@ -245,7 +247,7 @@ export function StackTrace({ props }: { props: Props }) {
 }
 
 export function Findings({ props }: { props: Props }) {
-  const { theme, run, openFile } = useUiRuntime();
+  const { theme, monoFont, run, openFile } = useUiRuntime();
   const parsed = useMemo(() => readFindings(props.items), [props.items]);
   const title = optionalText(props.title);
   const feedback = useItemFeedback(`findings:${propsKey(props.items)}`, {
@@ -325,7 +327,7 @@ export function Findings({ props }: { props: Props }) {
                   if (item.file && openFile) void openFile(item.file, item.line ?? undefined);
                 }}
               >
-                <Text style={{ color: theme.colors.accent, fontFamily: "monospace", fontSize: 11.5 }}>
+                <Text style={{ color: theme.colors.accent, fontFamily: monoFont, fontSize: 11.5 }}>
                   {loc}
                 </Text>
               </Pressable>
@@ -380,7 +382,7 @@ export function Findings({ props }: { props: Props }) {
 }
 
 export function Coverage({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const parsed = useMemo(() => readCoverage(props.report), [props.report]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { report } = parsed;
@@ -428,7 +430,7 @@ export function Coverage({ props }: { props: Props }) {
               }}
             >
               <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, flex: 1 }}>
+                <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12, flex: 1 }}>
                   {file.path}
                 </Text>
                 <Text style={{ color: toneColor(theme, coverageTone(pct)), fontSize: 12, fontWeight: "600" }}>
@@ -436,7 +438,7 @@ export function Coverage({ props }: { props: Props }) {
                 </Text>
               </View>
               {file.uncovered && file.uncovered.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: monoFont }}>
                   Uncovered lines: {file.uncovered.slice(0, 6).map(rangeLabel).join(", ")}
                 </Text>
               ) : null}
@@ -449,7 +451,7 @@ export function Coverage({ props }: { props: Props }) {
 }
 
 export function Dependencies({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const parsed = useMemo(() => readDependencies(props.report), [props.report]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { report } = parsed;
@@ -474,8 +476,8 @@ export function Dependencies({ props }: { props: Props }) {
                 gap: 2,
               }}
             >
-              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, fontWeight: "600" }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
                   {v.name}
                 </Text>
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 11, fontWeight: "700" }}>
@@ -516,10 +518,10 @@ export function Dependencies({ props }: { props: Props }) {
                   borderTopColor: theme.colors.border,
                 }}
               >
-                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+                <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
                   {pkg.name}
                 </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontFamily: "monospace", fontSize: 12 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontFamily: monoFont, fontSize: 12 }}>
                   {pkg.current} → <Text style={{ color: theme.colors.accent }}>{pkg.latest}</Text>
                 </Text>
               </View>
@@ -610,7 +612,7 @@ export function Pipeline({ props }: { props: Props }) {
 }
 
 export function Benchmark({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const unit = optionalText(props.unit);
   const parsed = useMemo(() => readBenchmark(props.results, unit), [props.results, unit]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -647,7 +649,7 @@ export function Benchmark({ props }: { props: Props }) {
               }}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{row.name}</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: monoFont }}>
                 {formatAmount(row.before, row.unit)} → {formatAmount(row.after, row.unit)}{" "}
                 {row.percent !== null ? (
                   <Text style={{ color, fontWeight: "600" }}>({formatPerfPercent(row.percent)})</Text>
@@ -679,6 +681,7 @@ export function Benchmark({ props }: { props: Props }) {
                 style={{
                   flexDirection: "row",
                   justifyContent: "space-between",
+                  gap: 8,
                   paddingHorizontal: 10,
                   paddingVertical: 8,
                   borderTopWidth: rIdx === 0 ? 0 : StyleSheet.hairlineWidth,
@@ -686,7 +689,7 @@ export function Benchmark({ props }: { props: Props }) {
                 }}
               >
                 <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{run.name}</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: monoFont }}>
                   {formatAmount(run.mean, report.unit)}{" "}
                   {run.ratio > 1 ? `(${formatRatio(run.ratio, run.ratioStddev)}×)` : "(fastest)"}
                 </Text>
@@ -720,7 +723,7 @@ export function Benchmark({ props }: { props: Props }) {
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{run.name}</Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: monoFont }}>
             {Object.entries(run.values)
               .map(([k, v]) => `${k}: ${v}`)
               .join(" · ")}
@@ -732,7 +735,7 @@ export function Benchmark({ props }: { props: Props }) {
 }
 
 export function Waterfall({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const unit = optionalText(props.unit);
   const parsed = useMemo(() => readWaterfall(props.spans, unit), [props.spans, unit]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -758,7 +761,7 @@ export function Waterfall({ props }: { props: Props }) {
               >
                 {span.name}
               </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: "monospace" }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: monoFont }}>
                 {formatMs(span.end - span.start)}
               </Text>
             </View>
@@ -781,7 +784,7 @@ export function Waterfall({ props }: { props: Props }) {
 }
 
 export function Treemap({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const unit = optionalText(props.unit);
   const parsed = useMemo(() => readTreemap(props.items, unit), [props.items, unit]);
   const [focusPath, setFocusPath] = useState("");
@@ -825,7 +828,7 @@ export function Treemap({ props }: { props: Props }) {
               }}
             >
               <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+                <Text style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12 }}>
                   {node.name}
                 </Text>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
@@ -851,7 +854,7 @@ export function Treemap({ props }: { props: Props }) {
 }
 
 export function Tests({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const parsed = useMemo(() => readTestRun(props.results), [props.results]);
   const title = optionalText(props.title);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -911,7 +914,7 @@ export function Tests({ props }: { props: Props }) {
               {tc.message ? (
                 <Text
                   selectable
-                  style={{ color: theme.colors.statusDanger, fontFamily: "monospace", fontSize: 11.5 }}
+                  style={{ color: theme.colors.statusDanger, fontFamily: monoFont, fontSize: 11.5 }}
                 >
                   {tc.message}
                 </Text>
@@ -925,7 +928,7 @@ export function Tests({ props }: { props: Props }) {
 }
 
 export function Json({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, monoFont } = useUiRuntime();
   const toast = useToast();
   const root = props.value ?? null;
   const label = optionalText(props.label);
@@ -1022,14 +1025,14 @@ export function Json({ props }: { props: Props }) {
                 <View style={{ width: 12 }} />
               )}
               {row.key !== null ? (
-                <Text style={{ color: theme.colors.accent, fontFamily: "monospace", fontSize: 12 }}>
+                <Text style={{ color: theme.colors.accent, fontFamily: monoFont, fontSize: 12 }}>
                   {String(row.key)}:
                 </Text>
               ) : null}
               <Text
                 selectable
                 numberOfLines={1}
-                style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, flex: 1 }}
+                style={{ color: theme.colors.foreground, fontFamily: monoFont, fontSize: 12, flex: 1 }}
               >
                 {expandable ? sizeText(row.value) : JSON.stringify(row.value)}
               </Text>

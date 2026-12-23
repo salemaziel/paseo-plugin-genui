@@ -1,13 +1,15 @@
 import React, { Component, type ComponentClass, type ComponentType, type ReactNode } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import type { ComponentName } from "../shared/core/catalog";
 import { defineClass } from "../shared/core/define-class";
 import type { UiNode } from "../shared/core/types";
 import { text, type Props } from "../shared/logic/values";
 import { useUiRuntime } from "./runtime";
+import { Text } from "./typography";
 
 export interface GroupedButton {
   readonly key: string;
+  readonly type: UiNode["type"];
   readonly props: Props;
   readonly element: ReactNode;
 }
@@ -116,11 +118,11 @@ export function RenderNodes({
       run = null;
       out.push(element);
     } else if (run === null) {
-      const buttons: GroupedButton[] = [{ key, props: node.props, element }];
+      const buttons: GroupedButton[] = [{ key, type: node.type, props: node.props, element }];
       run = buttons;
       out.push(<Group key={`buttons:${key}`} buttons={buttons} />);
     } else {
-      run.push({ key, props: node.props, element });
+      run.push({ key, type: node.type, props: node.props, element });
     }
   });
 

@@ -295,6 +295,18 @@ export function parseEvents(value: Value | undefined): { events: CalendarEvent[]
   return { events, skipped };
 }
 
+/** The events of one month grouped by day, in date order: the agenda a narrow calendar shows instead of a grid. */
+export function monthAgenda(events: readonly CalendarEvent[], month: Month): { day: number; key: string; events: CalendarEvent[] }[] {
+  const days: { day: number; key: string; events: CalendarEvent[] }[] = [];
+  for (const event of events) {
+    if (monthKey(event.day) !== monthKey(month)) continue;
+    const last = days[days.length - 1];
+    if (last !== undefined && last.key === event.key) last.events.push(event);
+    else days.push({ day: event.day.day, key: event.key, events: [event] });
+  }
+  return days;
+}
+
 /** The months the calendar can show: from the first to the last event, widened to `month` when given. */
 export function monthRange(events: readonly CalendarEvent[], requested: Month | null, today: Day): { first: Month; last: Month } {
   const indexes = events.map((event) => monthIndex(event.day));
